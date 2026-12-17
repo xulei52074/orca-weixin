@@ -20,10 +20,17 @@
   - `@<bot> <内容>`：单条消息临时指定某个 Bot 回答（支持别名如 `@ag`、`@gpt`、`@clawbot`）
 - **完整官方 iLink 协议能力**：
   - 无损 uint64 JSON 解析（精确保留 `message_id` / `msg_id` / `svr_id`，避免 JS 浮点数精度丢失）
-  - 35s 长轮询 `getupdates`、`get_updates_buf` 断点续传、`-14` 登录过期自动提醒
+  - 35s 长轮询 `getupdates`、`get_updates_buf` 断点续传、`-14` 登录过期持久化一次性提醒
   - 自动「正在输入中」状态保持与回复后取消（`getconfig` + `sendtyping`）
   - 长文本智能分段发送、引用消息（`ref_msg`）与语音转文字（`voice_item.text`）提取
   - AES-128-ECB CDN 加密媒体双向传输（图片、视频、文件附件）
+- **生产级可靠性加固**：
+  - **入站持久去重**：已处理的 `message_id` 原子落盘到 `seen-ids.json`（`0600`，上限 500 条），重启后不重复派发；损坏文件绝不静默覆盖。
+  - **连发消息合并**：主人连续发送的多条文本/图片/文件/视频在静默窗口（默认 2 秒，`config.json` 可配 `coalesceWindowMs`）内合并为一条 Orca 投递，引用与附件路径完整保留；`/agents`、`/use`、`@bot` 路由指令仍立即生效；等待窗口内保持「正在输入」。
+  - **媒体下载容错**：指数退避重试 + HTTP Range 断点续传 + `Content-Range`/`Content-Length` 完整性校验；最终失败时在投递给 Orca 的提示中逐一列出失败附件，绝不静默丢失。
+  - **告警闭环**：长轮询连续失败达到阈值（默认 10 分钟，可配 `pollFailureAlertMs`）时通知一次并写入活动/错误日志，恢复后再报一次平安；`-14` 只提醒一次并持久化标记，恢复/重新扫码后自动清除。
+  - **发送幂等与审计**：持久化 send intent（`send-ledger.json`，key → 稳定 `client_id`），同 key 重试复用同一 `client_id`；所有发送结果写入 `send-audit.jsonl`（成功 / 失败 / refused，绝不记录正文或 token）；主动推送在 `context_token` 失效时按腾讯语义用同一 `client_id` 无 token 兜底重试一次；CLI 与桥接共用同一套语义。
+  - **引用消息本地缓存**：缓存入站消息、机器人回显与出站消息的 id → 文本/附件本地路径（30 天 / 1 万条），服务端 `ref_msg` 缺正文时自动还原引用原文。
 - **独立 CLI 助手 + Agent Skill**：内置零依赖 `bin/orca-weixin.mjs` 与 `skills/orca-weixin/SKILL.md`，Orca Bot 可随时向主人微信推送图片、PDF、压缩包或进度消息。
 - **隐私与安全模型**：
   - 本地直连腾讯官方 `https://ilinkai.weixin.qq.com`，**零第三方中转服务器**
@@ -65,6 +72,12 @@ orca orchestration send --from term_xxxx --to bot:你的Bot名 --type question \
 - `account.json`：iLink 绑定凭据（仅执行 **退出绑定 / logout** 时才清除）
 - `sync-buf.json`：`get_updates_buf` 接收游标（在每批微信消息投递完成后原子落盘）
 - `pending-reqs.json`：尚未回传给微信的请求队列（`0600` 权限，24h 有效期；停止监听时不清空，重启/升级后自动恢复并继续转发）
+- `seen-ids.json`：持久去重的 `message_id` 列表（`0600`，原子写，最多保留 500 条）
+- `send-ledger.json`：发送幂等账本（key → `client_id` / `intent` / `sent`，`0600`，原子写，损坏时 fail-closed）
+- `send-audit.jsonl`：发送审计日志（只含方向、时间、id 与结果，不含正文与 token；保留最近 1000 行）
+- `quote-cache.json`：引用消息本地缓存（30 天 / 1 万条上限，损坏时改名为 `.corrupt-*` 保留现场）
+- `poll-state.json` / `alert-state.json`：轮询健康与告警状态（供 `health` / `watchdog` 与恢复通知使用）
+- `config.json` 新增可选配置（均有默认值，兼容旧配置）：`coalesceWindowMs`（默认 `2000` 毫秒；设为 `0` 可关闭合并）、`pollFailureAlertMs`（默认 `600000` 毫秒）
 
 推荐升级步骤：
 1. 在 Orca 命令面板运行 **`WeChat ClawBot: Drain & Stop for Upgrade`**（或点击面板里的 **停止**）：插件会先停止拉取新的微信消息、等待当前批次投递与游标落盘、再对 `orchestration inbox` 做排空转发并等待两个后台循环完全退出。
@@ -96,11 +109,18 @@ orca plugin install https://github.com/Lukechu88/orca-weixin --approve
 插件内置了独立的零依赖命令行工具 `bin/orca-weixin.mjs`（与面板共享 `~/.orca-weixin/` 凭据）：
 
 ```bash
-# 发送文本文件 + 图片/PDF 附件
-node <pluginDir>/bin/orca-weixin.mjs send --text-file /tmp/reply.txt --file /path/to/chart.png --file /path/to/report.pdf
+# 发送文本文件 + 图片/PDF 附件（--key 为幂等键，重试复用同一 client_id，防重复发送）
+node <pluginDir>/bin/orca-weixin.mjs send --text-file /tmp/reply.txt --file /path/to/chart.png --file /path/to/report.pdf --key reply-001
 
 # 查看当前绑定状态
 node <pluginDir>/bin/orca-weixin.mjs status
+
+# 运维命令
+node <pluginDir>/bin/orca-weixin.mjs health [--offline]           # 认证/队列/最近轮询自检；exit 0 正常 / 1 警告 / 2 异常
+node <pluginDir>/bin/orca-weixin.mjs stats                        # 本地状态快照（JSON：今日收发、账本、引用缓存、媒体占用、轮询）
+node <pluginDir>/bin/orca-weixin.mjs preflight [--offline]        # 登录前环境检查（Node 版本、状态目录可写、网络可达）
+node <pluginDir>/bin/orca-weixin.mjs prune-media [--max-age-days 30] [--max-bytes 524288000] [--dry-run]
+node <pluginDir>/bin/orca-weixin.mjs watchdog [--max-age-mins 30] # 监听心跳看门狗（0 新鲜/恢复/禁用，1 过期，可用状态目录 watchdog-off 暂停）
 ```
 
 配套的 Agent 技能文档位于 [`skills/orca-weixin/SKILL.md`](skills/orca-weixin/SKILL.md)。
@@ -122,10 +142,17 @@ node <pluginDir>/bin/orca-weixin.mjs status
   - `@<bot> <message>` — one-shot routing to a specific bot
 - **Full Official Tencent iLink Protocol**:
   - Lossless uint64 JSON parsing (`message_id`, `msg_id`, `svr_id`)
-  - 35s long-poll `getupdates` with persisted `get_updates_buf` and `-14` stale-token detection
+  - 35s long-poll `getupdates` with persisted `get_updates_buf` and persisted one-shot `-14` expiry reminder
   - Typing indicator keep-alive (`getconfig` + `sendtyping` `TYPING` / `CANCEL`)
   - Automatic chunking for long replies, quoted message (`ref_msg`) & voice STT (`voice_item.text`) extraction
   - AES-128-ECB CDN upload & download for images, videos, and files
+- **Production Hardening**:
+  - **Persistent inbound dedupe**: delivered `message_id`s are atomically persisted to `seen-ids.json` (`0600`, 500-entry cap, corrupt files never overwritten) so restarts cannot double-dispatch.
+  - **Burst coalescing**: messages the owner sends in quick succession (text/image/file/video mixed) are merged into one Orca dispatch after a quiet window (default 2s, configurable via `config.json` `coalesceWindowMs`); `/agents`, `/use`, and `@bot` routing directives still take effect immediately, and the typing indicator stays alive during the wait.
+  - **Resilient media downloads**: exponential backoff retry + HTTP Range resume + `Content-Range`/`Content-Length` integrity checks; when a download finally fails, the attachment is explicitly listed in the Orca prompt instead of being dropped silently.
+  - **Closed-loop alerting**: continuous poll failures alert once after the threshold (default 10 minutes, configurable via `pollFailureAlertMs`) with activity/error log entries, then send one recovery notice; `-14` expiry notifies once with a persisted marker that clears on recovery/re-login.
+  - **Idempotent sends + audit**: a persistent send ledger (`send-ledger.json`, key → stable `client_id`) makes retries of the same key reuse one `client_id`; every send result is audited in `send-audit.jsonl` (ok / failed / refused, never message bodies or tokens); proactive pushes retry once without `context_token` using the same `client_id`; the CLI and bridge share the same semantics.
+  - **Local quote cache**: caches inbound, echoed bot, and outbound message ids → text/local media paths (30 days / 10k entries) so `ref_msg` without body text can be restored locally.
 - **Security First**:
   - Connects directly from your machine to `https://ilinkai.weixin.qq.com` — **no cloud relay, no third-party proxy**
   - Strictly locks `allowFrom` to the `ilink_user_id` that scanned the QR code
@@ -153,6 +180,21 @@ orca plugin validate .
 orca plugin test .
 orca plugin check .
 ```
+
+### 🧰 Operations CLI
+
+```bash
+node <pluginDir>/bin/orca-weixin.mjs send --text "..." --key <idempotency-key>
+node <pluginDir>/bin/orca-weixin.mjs health [--offline]          # exit 0 ok / 1 warnings / 2 problems
+node <pluginDir>/bin/orca-weixin.mjs stats                       # offline JSON snapshot
+node <pluginDir>/bin/orca-weixin.mjs preflight [--offline]
+node <pluginDir>/bin/orca-weixin.mjs prune-media [--max-age-days 30] [--max-bytes 524288000] [--dry-run]
+node <pluginDir>/bin/orca-weixin.mjs watchdog [--max-age-mins 30]
+```
+
+New state files under `~/.orca-weixin/` (`0700` dir, `0600` files, atomic tmp+rename):
+`seen-ids.json`, `send-ledger.json`, `send-audit.jsonl`, `quote-cache.json`, `poll-state.json`, `alert-state.json`.
+Optional `config.json` fields with defaults: `coalesceWindowMs` (2000 ms, `0` disables coalescing) and `pollFailureAlertMs` (600000 ms).
 
 ### 📄 License
 
