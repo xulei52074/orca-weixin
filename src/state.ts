@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { ActivityEntry, BridgeConfigView } from './protocol'
+import { withFileLockSync } from './filelock'
 
 export interface AccountRecord {
   accountId: string
@@ -14,6 +15,10 @@ export interface AccountRecord {
 
 export interface PersistedBridgeConfig extends BridgeConfigView {
   terminalHandle?: string
+  /** Quiet window (ms) used to merge a burst of owner messages. */
+  coalesceWindowMs?: number
+  /** How long poll failures must persist before alerting the owner. */
+  pollFailureAlertMs?: number
 }
 
 export interface PendingReqMeta {
@@ -27,7 +32,114 @@ export interface PendingReqEntry extends PendingReqMeta {
   requestId: string
 }
 
+export interface QuoteCacheEntry {
+  text: string
+  kind: string
+  from: 'user' | 'bot'
+  at: number
+  media_path?: string
+  media_paths?: string[]
+}
+
+export interface QuoteCache {
+  by_id: Record<string, QuoteCacheEntry>
+  by_svr: Record<string, string>
+}
+
+export interface QuoteCacheLoadResult {
+  cache: QuoteCache
+  corrupt: boolean
+  error?: string
+}
+
+export interface SendLedgerEntry {
+  client_id: string
+  status: 'intent' | 'sent'
+  at: number
+  result?: string
+}
+
+export interface SendAuditEntry {
+  ts: number
+  direction: string
+  to: string
+  client_id: string | null
+  result: string
+  error?: string
+  attempt?: number
+  elapsed_ms?: number
+}
+
+export interface AlertState {
+  pollFailingSince?: number | null
+  pollFailureAlertedAt?: number | null
+  tokenExpiredSince?: number | null
+  tokenExpiredNotifiedAt?: number | null
+  tokenExpiredNotified?: boolean
+}
+
+export interface PollState {
+  updatedAt: number
+  lastPollAt: number | null
+  lastOkAt: number | null
+  lastError: string | null
+  consecutiveFailures: number
+  failingSince: number | null
+  running: boolean
+}
+
+export class StateFileCorruptError extends Error {
+  readonly file: string
+  constructor(file: string, message: string) {
+    super(message)
+    this.name = 'StateFileCorruptError'
+    this.file = file
+  }
+}
+
 const REQ_TTL_MS = 24 * 3600_000
+export const SEEN_CAP = 500
+export const SEEN_HARD_CAP = 1000
+export const QUOTE_CACHE_TTL_MS = 30 * 24 * 3600_000
+export const QUOTE_CACHE_CAP = 10_000
+export const SEND_LEDGER_TTL_MS = 24 * 3600_000
+export const SEND_AUDIT_CAP = 1000
+export const DEFAULT_COALESCE_WINDOW_MS = 2000
+export const DEFAULT_POLL_FAILURE_ALERT_MS = 10 * 60_000
+
+export function emptyQuoteCache(): QuoteCache {
+  return { by_id: {}, by_svr: {} }
+}
+
+export function trimQuoteCache(cache: QuoteCache, now = Date.now()): QuoteCache {
+  const byId = cache.by_id
+  for (const [mid, entry] of Object.entries(byId)) {
+    const at = Number(entry?.at ?? 0)
+    if (!entry || typeof entry !== 'object' || now - at > QUOTE_CACHE_TTL_MS) {
+      delete byId[mid]
+    }
+  }
+  const ids = Object.keys(byId)
+  if (ids.length > QUOTE_CACHE_CAP) {
+    ids.sort((a, b) => Number(byId[a]?.at ?? 0) - Number(byId[b]?.at ?? 0))
+    for (const mid of ids.slice(0, ids.length - QUOTE_CACHE_CAP)) delete byId[mid]
+  }
+  const bySvr: Record<string, string> = {}
+  for (const [svr, mid] of Object.entries(cache.by_svr)) {
+    if (mid && byId[mid]) bySvr[svr] = mid
+  }
+  return { by_id: byId, by_svr: bySvr }
+}
+
+export function resolveQuoteRefFromCache(
+  cache: QuoteCache,
+  ref: { msgId?: string; svrId?: string }
+): QuoteCacheEntry | null {
+  let target = ref.msgId ? String(ref.msgId) : ''
+  if (!target && ref.svrId) target = cache.by_svr[String(ref.svrId)] ?? ''
+  if (!target) return null
+  return cache.by_id[target] ?? null
+}
 
 export function resolveDefaultStateDir(): string {
   if (process.env.ORCA_WEIXIN_STATE_DIR?.trim()) {
@@ -99,15 +211,30 @@ export class StateStore {
     this.deleteFile('typing-tickets.json')
     this.deleteFile('typing-active.json')
     this.deleteFile('pending-reqs.json')
+    this.deleteFile('alert-state.json')
   }
 
   getConfig(): PersistedBridgeConfig {
     const raw = this.readJson<Partial<PersistedBridgeConfig>>('config.json', {})
+    const coalesceWindowMs =
+      typeof raw.coalesceWindowMs === 'number' &&
+      Number.isFinite(raw.coalesceWindowMs) &&
+      raw.coalesceWindowMs >= 0
+        ? raw.coalesceWindowMs
+        : DEFAULT_COALESCE_WINDOW_MS
+    const pollFailureAlertMs =
+      typeof raw.pollFailureAlertMs === 'number' &&
+      Number.isFinite(raw.pollFailureAlertMs) &&
+      raw.pollFailureAlertMs > 0
+        ? raw.pollFailureAlertMs
+        : DEFAULT_POLL_FAILURE_ALERT_MS
     return {
       routingMode: raw.routingMode === 'direct' ? 'direct' : 'unified',
       entryBot: typeof raw.entryBot === 'string' ? raw.entryBot : '',
       defaultBot: typeof raw.defaultBot === 'string' ? raw.defaultBot : '',
       autoStart: Boolean(raw.autoStart),
+      coalesceWindowMs,
+      pollFailureAlertMs,
       ...(raw.terminalHandle ? { terminalHandle: raw.terminalHandle } : {})
     }
   }
@@ -222,5 +349,302 @@ export class StateStore {
 
   clearActivity(): void {
     this.writeJsonSecure('activity.json', [])
+  }
+
+  private readJsonStrict(name: string): {
+    exists: boolean
+    ok: boolean
+    value?: unknown
+    error?: string
+  } {
+    const fp = this.filePath(name)
+    let text: string
+    try {
+      text = fs.readFileSync(fp, 'utf-8')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { exists: false, ok: true }
+      return { exists: true, ok: false, error: String(err) }
+    }
+    try {
+      return { exists: true, ok: true, value: JSON.parse(text) }
+    } catch (err) {
+      return { exists: true, ok: false, error: String(err) }
+    }
+  }
+
+  private quarantineFile(name: string): string | null {
+    const fp = this.filePath(name)
+    const target = `${fp}.corrupt-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`
+    try {
+      fs.renameSync(fp, target)
+      return target
+    } catch {
+      return null
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Persistent inbound dedupe (seen-ids.json)
+  // -------------------------------------------------------------------------
+
+  loadSeenIds(): { ids: string[]; corrupt: boolean } {
+    const res = this.readJsonStrict('seen-ids.json')
+    if (!res.exists) return { ids: [], corrupt: false }
+    if (!res.ok || !Array.isArray(res.value)) return { ids: [], corrupt: true }
+    const ids = res.value.filter((v): v is string => typeof v === 'string' && v.length > 0)
+    return { ids, corrupt: false }
+  }
+
+  /**
+   * Merge newly delivered message ids into seen-ids.json. A corrupt file is
+   * left untouched (never overwritten with just the latest batch), because
+   * wiping the dedupe history could double-reply a server redelivery.
+   */
+  markSeenIds(ids: string[], opts: { cap?: number } = {}): { ok: boolean; corrupt: boolean; count: number } {
+    const unique = [...new Set(ids.filter((id) => typeof id === 'string' && id.length > 0))]
+    if (unique.length === 0) {
+      const current = this.loadSeenIds()
+      return { ok: !current.corrupt, corrupt: current.corrupt, count: current.ids.length }
+    }
+    // Keep a batch larger than the soft cap whole (so a crash before the
+    // cursor write cannot roll off in-batch ids), but never exceed the hard cap.
+    const cap = Math.min(SEEN_HARD_CAP, Math.max(opts.cap ?? SEEN_CAP, unique.length))
+    try {
+      return withFileLockSync(this.filePath('seen-ids.lock'), () => {
+        const current = this.loadSeenIds()
+        if (current.corrupt) {
+          return { ok: false, corrupt: true, count: 0 }
+        }
+        const merged = [...current.ids]
+        const have = new Set(merged)
+        for (const id of unique) {
+          if (!have.has(id)) {
+            have.add(id)
+            merged.push(id)
+          }
+        }
+        const trimmed = merged.slice(-cap)
+        this.writeJsonSecure('seen-ids.json', trimmed)
+        return { ok: true, corrupt: false, count: trimmed.length }
+      })
+    } catch {
+      return { ok: false, corrupt: false, count: 0 }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Send ledger + audit log
+  // -------------------------------------------------------------------------
+
+  loadSendLedger(): Record<string, SendLedgerEntry> {
+    const res = this.readJsonStrict('send-ledger.json')
+    if (!res.exists) return {}
+    if (!res.ok) {
+      throw new StateFileCorruptError('send-ledger.json', `send ledger unreadable: ${res.error ?? 'invalid JSON'}`)
+    }
+    const value = res.value
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new StateFileCorruptError('send-ledger.json', 'send ledger is not an object')
+    }
+    return value as Record<string, SendLedgerEntry>
+  }
+
+  writeSendLedger(book: Record<string, SendLedgerEntry>): void {
+    this.writeJsonSecure('send-ledger.json', book)
+  }
+
+  appendSendAudit(entry: SendAuditEntry): void {
+    try {
+      this.ensureDirs()
+      const fp = this.filePath('send-audit.jsonl')
+      fs.appendFileSync(fp, `${JSON.stringify(entry)}\n`, { encoding: 'utf-8', mode: 0o600 })
+      try {
+        fs.chmodSync(fp, 0o600)
+      } catch {}
+      let lines: string[] | null = null
+      try {
+        lines = fs.readFileSync(fp, 'utf-8').split('\n').filter((l) => l.trim().length > 0)
+      } catch {}
+      if (lines && lines.length > SEND_AUDIT_CAP) {
+        const kept = lines.slice(-SEND_AUDIT_CAP)
+        const tmp = `${fp}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`
+        fs.writeFileSync(tmp, `${kept.join('\n')}\n`, { encoding: 'utf-8', mode: 0o600 })
+        fs.renameSync(tmp, fp)
+        try {
+          fs.chmodSync(fp, 0o600)
+        } catch {}
+      }
+    } catch {}
+  }
+
+  readSendAudit(): { entries: SendAuditEntry[]; corruptLines: number } {
+    const fp = this.filePath('send-audit.jsonl')
+    let raw: string
+    try {
+      raw = fs.readFileSync(fp, 'utf-8')
+    } catch {
+      return { entries: [], corruptLines: 0 }
+    }
+    const entries: SendAuditEntry[] = []
+    let corruptLines = 0
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      try {
+        const parsed = JSON.parse(trimmed) as unknown
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          corruptLines += 1
+          continue
+        }
+        entries.push(parsed as SendAuditEntry)
+      } catch {
+        corruptLines += 1
+      }
+    }
+    return { entries, corruptLines }
+  }
+
+  // -------------------------------------------------------------------------
+  // Quote cache (quote-cache.json)
+  // -------------------------------------------------------------------------
+
+  loadQuoteCache(): QuoteCacheLoadResult {
+    const res = this.readJsonStrict('quote-cache.json')
+    if (!res.exists) return { cache: emptyQuoteCache(), corrupt: false }
+    if (!res.ok) {
+      return { cache: emptyQuoteCache(), corrupt: true, error: res.error }
+    }
+    const raw = res.value
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { cache: emptyQuoteCache(), corrupt: true, error: 'quote cache is not an object' }
+    }
+    const obj = raw as { by_id?: unknown; by_svr?: unknown }
+    if (obj.by_id === undefined) {
+      return { cache: emptyQuoteCache(), corrupt: true, error: 'quote cache missing by_id' }
+    }
+    if (!obj.by_id || typeof obj.by_id !== 'object' || Array.isArray(obj.by_id)) {
+      return { cache: emptyQuoteCache(), corrupt: true, error: 'quote cache by_id is not an object' }
+    }
+    const byId: Record<string, QuoteCacheEntry> = {}
+    for (const [mid, value] of Object.entries(obj.by_id as Record<string, unknown>)) {
+      if (!mid || !value || typeof value !== 'object' || Array.isArray(value)) continue
+      const ent = value as Partial<QuoteCacheEntry>
+      byId[mid] = {
+        text: typeof ent.text === 'string' ? ent.text : '',
+        kind: typeof ent.kind === 'string' ? ent.kind : 'text',
+        from: ent.from === 'bot' ? 'bot' : 'user',
+        at: typeof ent.at === 'number' ? ent.at : 0,
+        ...(typeof ent.media_path === 'string' && ent.media_path
+          ? { media_path: ent.media_path }
+          : {}),
+        ...(Array.isArray(ent.media_paths)
+          ? { media_paths: ent.media_paths.filter((p): p is string => typeof p === 'string') }
+          : {})
+      }
+    }
+    const bySvr: Record<string, string> = {}
+    if (obj.by_svr && typeof obj.by_svr === 'object' && !Array.isArray(obj.by_svr)) {
+      for (const [svr, mid] of Object.entries(obj.by_svr as Record<string, unknown>)) {
+        if (typeof mid === 'string' && mid) bySvr[svr] = mid
+      }
+    }
+    return { cache: { by_id: byId, by_svr: bySvr }, corrupt: false }
+  }
+
+  /**
+   * Best-effort merge into the quote cache. A corrupt cache is moved aside to
+   * quote-cache.json.corrupt-* (never silently discarded) before rebuilding.
+   */
+  upsertQuoteEntries(
+    entries: Record<string, QuoteCacheEntry>,
+    svrMap?: Record<string, string>
+  ): { ok: boolean; quarantined?: string; error?: string } {
+    if (Object.keys(entries).length === 0 && (!svrMap || Object.keys(svrMap).length === 0)) {
+      return { ok: true }
+    }
+    try {
+      return withFileLockSync(this.filePath('quote-cache.lock'), () => {
+        let quarantined: string | undefined
+        let loaded = this.loadQuoteCache()
+        if (loaded.corrupt) {
+          const target = this.quarantineFile('quote-cache.json')
+          if (target) quarantined = target
+          loaded = { cache: emptyQuoteCache(), corrupt: false }
+        }
+        const cache: QuoteCache = {
+          by_id: { ...loaded.cache.by_id },
+          by_svr: { ...loaded.cache.by_svr }
+        }
+        for (const [mid, ent] of Object.entries(entries)) {
+          cache.by_id[mid] = ent
+        }
+        if (svrMap) {
+          for (const [svr, mid] of Object.entries(svrMap)) {
+            if (svr && mid) cache.by_svr[svr] = mid
+          }
+        }
+        const trimmed = trimQuoteCache(cache)
+        this.writeJsonSecure('quote-cache.json', trimmed)
+        return { ok: true, ...(quarantined ? { quarantined } : {}) }
+      })
+    } catch (err) {
+      return { ok: false, error: String(err) }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Alert + poll health state
+  // -------------------------------------------------------------------------
+
+  loadAlertState(): { state: AlertState; corrupt: boolean } {
+    const res = this.readJsonStrict('alert-state.json')
+    if (!res.exists) return { state: {}, corrupt: false }
+    if (!res.ok || !res.value || typeof res.value !== 'object' || Array.isArray(res.value)) {
+      return { state: {}, corrupt: true }
+    }
+    return { state: res.value as AlertState, corrupt: false }
+  }
+
+  saveAlertState(patch: Partial<AlertState>): { quarantined?: string } {
+    const loaded = this.loadAlertState()
+    let quarantined: string | undefined
+    if (loaded.corrupt) {
+      const target = this.quarantineFile('alert-state.json')
+      if (target) quarantined = target
+    }
+    const next: AlertState = {
+      ...(loaded.corrupt ? {} : loaded.state),
+      ...patch
+    }
+    this.writeJsonSecure('alert-state.json', next)
+    return quarantined ? { quarantined } : {}
+  }
+
+  loadPollState(): { state: PollState | null; corrupt: boolean } {
+    const res = this.readJsonStrict('poll-state.json')
+    if (!res.exists) return { state: null, corrupt: false }
+    if (!res.ok || !res.value || typeof res.value !== 'object' || Array.isArray(res.value)) {
+      return { state: null, corrupt: true }
+    }
+    const raw = res.value as Partial<PollState>
+    const state: PollState = {
+      updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : 0,
+      lastPollAt: typeof raw.lastPollAt === 'number' ? raw.lastPollAt : null,
+      lastOkAt: typeof raw.lastOkAt === 'number' ? raw.lastOkAt : null,
+      lastError: typeof raw.lastError === 'string' ? raw.lastError : null,
+      consecutiveFailures:
+        typeof raw.consecutiveFailures === 'number' && raw.consecutiveFailures >= 0
+          ? raw.consecutiveFailures
+          : 0,
+      failingSince: typeof raw.failingSince === 'number' ? raw.failingSince : null,
+      running: Boolean(raw.running)
+    }
+    return { state, corrupt: false }
+  }
+
+  savePollState(state: PollState): void {
+    const loaded = this.loadPollState()
+    if (loaded.corrupt) this.quarantineFile('poll-state.json')
+    this.writeJsonSecure('poll-state.json', state)
   }
 }

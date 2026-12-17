@@ -6,6 +6,7 @@ import { assert, test } from 'orca/testing'
 import {
   MessageItemType,
   STALE_TOKEN_ERRCODE,
+  WeixinSendError,
   decryptAesEcb,
   detectUploadMediaType,
   downloadInboundMedia,
@@ -16,6 +17,7 @@ import {
   parseWeixinApiJson,
   pollQRStatus,
   sendMediaFile,
+  sendText,
   splitLongText,
   UploadMediaType,
   type FetchLike
@@ -235,4 +237,190 @@ test('pollQRStatus & getUpdates handle redirect, verify_code, and -14 stale toke
 
   const updates = await getUpdates({ token: 'old-tok', fetchFn: mockFetch })
   assert.equal(updates.errcode, STALE_TOKEN_ERRCODE)
+})
+
+test('downloadInboundMedia resumes with HTTP Range after a truncated body and verifies completeness', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-weixin-media-resume-'))
+  try {
+    const key = crypto.randomBytes(16)
+    const plaintext = crypto.randomBytes(4096)
+    const ciphertext = encryptAesEcb(plaintext, key)
+    const keyB64 = Buffer.from(key.toString('hex'), 'utf-8').toString('base64')
+    const cut = Math.floor(ciphertext.length / 2)
+    const item = {
+      type: MessageItemType.IMAGE,
+      image_item: { media: { full_url: 'https://cdn.test/resume', aes_key: keyB64 } }
+    }
+
+    const ranges: Array<string | null> = []
+    const mockFetch: FetchLike = async (_input, init) => {
+      const headers = new Headers(init?.headers as HeadersInit | undefined)
+      const range = headers.get('range')
+      ranges.push(range)
+      if (!range) {
+        return new Response(new Uint8Array(ciphertext.subarray(0, cut)), {
+          status: 200,
+          headers: { 'Content-Length': String(ciphertext.length) }
+        })
+      }
+      const start = Number(String(range).replace(/^bytes=/, '').replace(/-$/, ''))
+      const rest = ciphertext.subarray(start)
+      return new Response(new Uint8Array(rest), {
+        status: 206,
+        headers: {
+          'Content-Length': String(rest.length),
+          'Content-Range': `bytes ${start}-${ciphertext.length - 1}/${ciphertext.length}`
+        }
+      })
+    }
+    const sleeps: number[] = []
+    const dl = await downloadInboundMedia(item, path.join(tmpDir, 'inbound'), 'https://cdn.test', mockFetch, {
+      retryBaseDelayMs: 10,
+      sleep: async (ms) => {
+        sleeps.push(ms)
+      }
+    })
+    assert.ok(dl)
+    assert.deepEqual(fs.readFileSync(dl!.path), plaintext)
+    assert.deepEqual(ranges, [null, `bytes=${cut}-`])
+    assert.deepEqual(sleeps, [10])
+
+    // Server ignoring Range (200 full body on retry) still completes cleanly.
+    let attempt = 0
+    const ignoreRangeFetch: FetchLike = async () => {
+      attempt += 1
+      if (attempt === 1) {
+        return new Response(new Uint8Array(ciphertext.subarray(0, cut)), {
+          status: 200,
+          headers: { 'Content-Length': String(ciphertext.length) }
+        })
+      }
+      return new Response(new Uint8Array(ciphertext), {
+        status: 200,
+        headers: { 'Content-Length': String(ciphertext.length) }
+      })
+    }
+    const dl2 = await downloadInboundMedia(item, path.join(tmpDir, 'inbound2'), 'https://cdn.test', ignoreRangeFetch, {
+      retryBaseDelayMs: 0,
+      sleep: async () => {}
+    })
+    assert.ok(dl2)
+    assert.deepEqual(fs.readFileSync(dl2!.path), plaintext)
+    assert.equal(attempt, 2)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('downloadInboundMedia backs off exponentially and rejects permanently truncated media without writing a file', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-weixin-media-fail-'))
+  try {
+    const key = crypto.randomBytes(16)
+    const ciphertext = encryptAesEcb(crypto.randomBytes(2048), key)
+    const keyB64 = Buffer.from(key.toString('hex'), 'utf-8').toString('base64')
+    const cut = Math.floor(ciphertext.length / 3)
+    const item = {
+      type: MessageItemType.FILE,
+      file_item: {
+        file_name: 'report.pdf',
+        media: { full_url: 'https://cdn.test/truncated', aes_key: keyB64 }
+      }
+    }
+    const mockFetch: FetchLike = async () =>
+      new Response(new Uint8Array(ciphertext.subarray(0, cut)), {
+        status: 200,
+        headers: { 'Content-Length': String(ciphertext.length) }
+      })
+    const sleeps: number[] = []
+    let failed = false
+    try {
+      await downloadInboundMedia(item, path.join(tmpDir, 'inbound'), 'https://cdn.test', mockFetch, {
+        maxAttempts: 4,
+        retryBaseDelayMs: 10,
+        sleep: async (ms) => {
+          sleeps.push(ms)
+        }
+      })
+    } catch (err) {
+      failed = true
+      assert.match(String((err as Error).message), /incomplete download after 4 attempts/)
+    }
+    assert.equal(failed, true)
+    assert.deepEqual(sleeps, [10, 20, 40])
+    const inboundDir = path.join(tmpDir, 'inbound')
+    assert.deepEqual(fs.existsSync(inboundDir) ? fs.readdirSync(inboundDir) : [], [])
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('sendText retries once without context_token on stale-token responses, reusing the same client_id', async () => {
+  const calls: Array<{ url: string; body: Record<string, any> }> = []
+  let step = 0
+  const mockFetch: FetchLike = async (input, init) => {
+    calls.push({ url: String(input), body: JSON.parse(String(init?.body ?? '{}')) })
+    step += 1
+    if (step === 1) return Response.json({ ret: -2, errmsg: 'prepare failed' })
+    return Response.json({ ret: 0, message_id: 'msg-ok-1' })
+  }
+  const results = await sendText({
+    baseUrl: 'https://example.invalid',
+    token: 'tok',
+    to: 'owner',
+    text: 'hello',
+    contextToken: 'ctx-stale',
+    fetchFn: mockFetch
+  })
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].body.msg.context_token, 'ctx-stale')
+  assert.equal(calls[1].body.msg.context_token, undefined)
+  assert.equal(calls[0].body.msg.client_id, calls[1].body.msg.client_id)
+  assert.equal(results[0].clientId, calls[0].body.msg.client_id)
+  assert.equal(results[0].serverMessageId, 'msg-ok-1')
+
+  // code=0 but "prepare failed" is still the stale-token signature.
+  const calls2: Array<Record<string, any>> = []
+  let step2 = 0
+  const mockFetch2: FetchLike = async (_input, init) => {
+    calls2.push(JSON.parse(String(init?.body ?? '{}')))
+    step2 += 1
+    if (step2 === 1) return Response.json({ ret: 0, code: 0, errmsg: 'prepare failed' })
+    return Response.json({ ret: 0, message_id: 'msg-ok-2' })
+  }
+  const res2 = await sendText({
+    baseUrl: 'https://example.invalid',
+    token: 'tok',
+    to: 'owner',
+    text: 'hello again',
+    contextToken: 'ctx-stale',
+    fetchFn: mockFetch2
+  })
+  assert.equal(calls2.length, 2)
+  assert.equal(calls2[0].msg.client_id, calls2[1].msg.client_id)
+  assert.equal(calls2[1].msg.context_token, undefined)
+  assert.equal(res2[0].serverMessageId, 'msg-ok-2')
+})
+
+test('sendText does not retry token_expired (-14) and surfaces the failure', async () => {
+  let count = 0
+  const mockFetch: FetchLike = async () => {
+    count += 1
+    return Response.json({ ret: -14, errmsg: 'expired' })
+  }
+  let error: unknown = null
+  try {
+    await sendText({
+      baseUrl: 'https://example.invalid',
+      token: 'tok',
+      to: 'owner',
+      text: 'hi',
+      contextToken: 'ctx',
+      fetchFn: mockFetch
+    })
+  } catch (err) {
+    error = err
+  }
+  assert.ok(error instanceof WeixinSendError)
+  assert.equal((error as WeixinSendError).outcome, 'token_expired')
+  assert.equal(count, 1)
 })

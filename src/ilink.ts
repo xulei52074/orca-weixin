@@ -59,6 +59,23 @@ export interface MediaRef {
   encrypt_type?: number
 }
 
+export interface RefMessage {
+  title?: string
+  msg_id?: string
+  svr_id?: string
+  message_item?: {
+    msg_id?: string
+    type?: number
+    text_item?: { text?: string }
+  }
+  partial_text?: {
+    start?: string
+    end?: string
+    startindex?: number
+    endindex?: number
+  }
+}
+
 export interface WeixinMessageItem {
   type: number
   msg_id?: string
@@ -67,14 +84,12 @@ export interface WeixinMessageItem {
   image_item?: { media?: MediaRef; aeskey?: string; mid_size?: number }
   file_item?: { media?: MediaRef; file_name?: string; len?: string }
   video_item?: { media?: MediaRef; video_size?: number }
-  ref_msg?: {
-    title?: string
-    message_item?: { text_item?: { text?: string } }
-  }
+  ref_msg?: RefMessage
 }
 
 export interface WeixinMessage {
   message_id?: string
+  svr_id?: string
   seq?: number
   create_time_ms?: number
   from_user_id?: string
@@ -124,10 +139,19 @@ export interface DownloadedMedia {
   fileName?: string
 }
 
+export interface ExtractedQuoteRef {
+  msgId?: string
+  svrId?: string
+  title?: string
+  text?: string
+  fragment?: { start?: string; end?: string }
+}
+
 export interface ExtractedMessageContent {
   text: string
   quoteSummary: string
   mediaItems: WeixinMessageItem[]
+  quoteRef?: ExtractedQuoteRef
 }
 
 export function buildBaseInfo(): { channel_version: string; bot_agent: string } {
@@ -478,8 +502,68 @@ export async function sendTyping(opts: {
   })
 }
 
-function generateClientId(): string {
+export function generateClientId(): string {
   return `orca-weixin-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`
+}
+
+export interface SendResponse {
+  code?: number
+  ret?: number
+  errcode?: number
+  errmsg?: string
+  message_id?: string
+  [key: string]: unknown
+}
+
+export type SendOutcome = 'ok' | 'token_expired' | 'app_error'
+
+export class WeixinSendError extends Error {
+  readonly outcome: 'token_expired' | 'app_error' | 'network'
+  readonly response?: SendResponse
+  readonly attempts: number
+
+  constructor(
+    message: string,
+    outcome: 'token_expired' | 'app_error' | 'network',
+    response?: SendResponse,
+    attempts = 1
+  ) {
+    super(message)
+    this.name = 'WeixinSendError'
+    this.outcome = outcome
+    this.response = response
+    this.attempts = attempts
+  }
+}
+
+export function classifySendResponse(resp: SendResponse): SendOutcome {
+  if (
+    resp.code === STALE_TOKEN_ERRCODE ||
+    resp.ret === STALE_TOKEN_ERRCODE ||
+    resp.errcode === STALE_TOKEN_ERRCODE
+  ) {
+    return 'token_expired'
+  }
+  const hasError =
+    (resp.code !== undefined && resp.code !== 0) ||
+    (resp.ret !== undefined && resp.ret !== 0) ||
+    (resp.errcode !== undefined && resp.errcode !== 0)
+  return hasError ? 'app_error' : 'ok'
+}
+
+/**
+ * Mirrors muse's `_proactive_needs_tokenless_retry`: any non-ok response, a
+ * ret == -2 signature, or a `prepare failed` errmsg means the cached
+ * context_token may be stale, so a proactive push retries once without it.
+ */
+export function sendNeedsTokenlessRetry(resp: SendResponse): boolean {
+  if (classifySendResponse(resp) !== 'ok') return true
+  if (resp.ret === -2) return true
+  return /prepare failed/i.test(String(resp.errmsg ?? ''))
+}
+
+function describeSendFailure(resp: SendResponse): string {
+  return `sendMessage ret=${resp.ret ?? 0} code=${resp.code ?? 0} errcode=${resp.errcode ?? 0} errmsg=${resp.errmsg ?? '(none)'}`
 }
 
 export function splitLongText(text: string, maxChars = 3600): string[] {
@@ -504,40 +588,71 @@ export async function sendMessageItem(opts: {
   item: WeixinMessageItem
   contextToken?: string
   fetchFn?: FetchLike
-}): Promise<{ clientId: string; serverMessageId?: string }> {
+  clientId?: string
+  /** Retry once without context_token when the server reports a stale token. */
+  fallbackWithoutToken?: boolean
+}): Promise<{ clientId: string; serverMessageId?: string; attempts: number }> {
   const {
     baseUrl = DEFAULT_BASE_URL,
     token,
     to,
     item,
     contextToken,
-    fetchFn = fetch
+    fetchFn = fetch,
+    clientId: providedClientId,
+    fallbackWithoutToken = false
   } = opts
-  const clientId = generateClientId()
-  const rawText = await apiPostFetch({
-    baseUrl,
-    endpoint: 'ilink/bot/sendmessage',
-    body: JSON.stringify({
-      msg: {
-        from_user_id: '',
-        to_user_id: to,
-        client_id: clientId,
-        message_type: MessageType.BOT,
-        message_state: MessageState.FINISH,
-        item_list: [item],
-        context_token: contextToken || undefined
-      },
-      base_info: buildBaseInfo()
-    }),
-    token,
-    timeoutMs: DEFAULT_API_TIMEOUT_MS,
-    fetchFn
-  })
-  const resp = parseWeixinApiJson<{ ret?: number; errmsg?: string; message_id?: string }>(rawText)
-  if (resp.ret && resp.ret !== 0) {
-    throw new Error(`sendMessage ret=${resp.ret} errmsg=${resp.errmsg ?? '(none)'}`)
+  const clientId = providedClientId ?? generateClientId()
+  const postOnce = async (ctxToken?: string): Promise<SendResponse> => {
+    const rawText = await apiPostFetch({
+      baseUrl,
+      endpoint: 'ilink/bot/sendmessage',
+      body: JSON.stringify({
+        msg: {
+          from_user_id: '',
+          to_user_id: to,
+          client_id: clientId,
+          message_type: MessageType.BOT,
+          message_state: MessageState.FINISH,
+          item_list: [item],
+          context_token: ctxToken || undefined
+        },
+        base_info: buildBaseInfo()
+      }),
+      token,
+      timeoutMs: DEFAULT_API_TIMEOUT_MS,
+      fetchFn
+    })
+    return parseWeixinApiJson<SendResponse>(rawText)
   }
-  return { clientId, serverMessageId: resp.message_id }
+
+  let attempts = 1
+  let resp: SendResponse
+  try {
+    resp = await postOnce(contextToken)
+  } catch (err) {
+    throw new WeixinSendError(`sendMessage network error: ${String(err)}`, 'network', undefined, attempts)
+  }
+  let outcome = classifySendResponse(resp)
+  if (outcome === 'token_expired') {
+    throw new WeixinSendError('sendMessage token expired (-14)', 'token_expired', resp, attempts)
+  }
+  if (fallbackWithoutToken && contextToken && sendNeedsTokenlessRetry(resp)) {
+    attempts = 2
+    try {
+      resp = await postOnce(undefined)
+    } catch (err) {
+      throw new WeixinSendError(`sendMessage network error: ${String(err)}`, 'network', undefined, attempts)
+    }
+    outcome = classifySendResponse(resp)
+    if (outcome === 'token_expired') {
+      throw new WeixinSendError('sendMessage token expired (-14)', 'token_expired', resp, attempts)
+    }
+  }
+  if (outcome !== 'ok') {
+    throw new WeixinSendError(describeSendFailure(resp), 'app_error', resp, attempts)
+  }
+  return { clientId, serverMessageId: resp.message_id, attempts }
 }
 
 export async function sendText(opts: {
@@ -547,10 +662,19 @@ export async function sendText(opts: {
   text: string
   contextToken?: string
   fetchFn?: FetchLike
-}): Promise<{ clientId: string; serverMessageId?: string }[]> {
-  const { baseUrl = DEFAULT_BASE_URL, token, to, text, contextToken, fetchFn = fetch } = opts
+  fallbackWithoutToken?: boolean
+}): Promise<{ clientId: string; serverMessageId?: string; attempts?: number }[]> {
+  const {
+    baseUrl = DEFAULT_BASE_URL,
+    token,
+    to,
+    text,
+    contextToken,
+    fetchFn = fetch,
+    fallbackWithoutToken = true
+  } = opts
   const chunks = splitLongText(String(text ?? '').trim())
-  const results: { clientId: string; serverMessageId?: string }[] = []
+  const results: { clientId: string; serverMessageId?: string; attempts?: number }[] = []
   for (const chunk of chunks) {
     if (!chunk) continue
     const r = await sendMessageItem({
@@ -559,7 +683,8 @@ export async function sendText(opts: {
       to,
       item: { type: MessageItemType.TEXT, text_item: { text: chunk } },
       contextToken,
-      fetchFn
+      fetchFn,
+      fallbackWithoutToken
     })
     results.push(r)
   }
@@ -612,7 +737,9 @@ export async function sendMediaFile(opts: {
   filePath: string
   contextToken?: string
   fetchFn?: FetchLike
-}): Promise<{ clientId: string; serverMessageId?: string }> {
+  clientId?: string
+  fallbackWithoutToken?: boolean
+}): Promise<{ clientId: string; serverMessageId?: string; attempts?: number }> {
   const {
     baseUrl = DEFAULT_BASE_URL,
     cdnBaseUrl = DEFAULT_CDN_BASE_URL,
@@ -620,7 +747,9 @@ export async function sendMediaFile(opts: {
     to,
     filePath,
     contextToken,
-    fetchFn = fetch
+    fetchFn = fetch,
+    clientId,
+    fallbackWithoutToken = true
   } = opts
   const plaintext = await fsp.readFile(filePath)
   const rawsize = plaintext.length
@@ -706,7 +835,16 @@ export async function sendMediaFile(opts: {
     }
   }
 
-  return sendMessageItem({ baseUrl, token, to, item, contextToken, fetchFn })
+  return sendMessageItem({
+    baseUrl,
+    token,
+    to,
+    item,
+    contextToken,
+    fetchFn,
+    clientId,
+    fallbackWithoutToken
+  })
 }
 
 function guessImageExt(buf: Buffer): string {
@@ -717,86 +855,283 @@ function guessImageExt(buf: Buffer): string {
   return '.jpg'
 }
 
+export const MEDIA_MAX_BYTES = 100 * 1024 * 1024
+export const DEFAULT_DOWNLOAD_MAX_ATTEMPTS = 4
+
+export interface MediaDownloadOptions {
+  maxAttempts?: number
+  retryBaseDelayMs?: number
+  maxBytes?: number
+  /** Injectable sleep so unit tests do not wait on real backoff delays. */
+  sleep?: (ms: number) => Promise<void>
+}
+
+class MediaDownloadFatalError extends Error {}
+
+export function describeMediaItem(item: WeixinMessageItem): string {
+  if (item.type === MessageItemType.IMAGE) return '[图片]'
+  if (item.type === MessageItemType.FILE) {
+    const name = item.file_item?.file_name?.trim()
+    return name ? `[文件：${name}]` : '[文件]'
+  }
+  if (item.type === MessageItemType.VIDEO) return '[视频]'
+  if (item.type === MessageItemType.VOICE) return '[语音]'
+  return `[消息类型 ${item.type}]`
+}
+
+interface ResolvedInboundMedia {
+  kind: 'image' | 'file' | 'video'
+  url: string
+  keyBase64?: string
+  fileName?: string
+}
+
+function resolveInboundMedia(item: WeixinMessageItem, cdnBaseUrl: string): ResolvedInboundMedia | null {
+  const buildUrl = (media: MediaRef | undefined): string | null => {
+    if (!media) return null
+    if (media.full_url?.trim()) return media.full_url.trim()
+    if (media.encrypt_query_param) {
+      return `${cdnBaseUrl}/download?encrypted_query_param=${encodeURIComponent(media.encrypt_query_param)}`
+    }
+    return null
+  }
+
+  if (item.type === MessageItemType.IMAGE) {
+    const img = item.image_item
+    const url = buildUrl(img?.media)
+    if (!url) return null
+    const keyBase64 = img?.aeskey
+      ? Buffer.from(img.aeskey, 'hex').toString('base64')
+      : img?.media?.aes_key
+    return { kind: 'image', url, ...(keyBase64 ? { keyBase64 } : {}) }
+  }
+
+  if (item.type === MessageItemType.FILE) {
+    const f = item.file_item
+    const url = buildUrl(f?.media)
+    if (!url || !f?.media?.aes_key) return null
+    return { kind: 'file', url, keyBase64: f.media.aes_key, ...(f.file_name ? { fileName: f.file_name } : {}) }
+  }
+
+  if (item.type === MessageItemType.VIDEO) {
+    const v = item.video_item
+    const url = buildUrl(v?.media)
+    if (!url || !v?.media?.aes_key) return null
+    return { kind: 'video', url, keyBase64: v.media.aes_key }
+  }
+
+  return null
+}
+
+function parseContentRangeTotal(header: string | null): number | null {
+  if (!header) return null
+  const m = header.match(/\/(\d+)\s*$/)
+  if (!m) return null
+  const n = Number(m[1])
+  return Number.isFinite(n) && n >= 0 ? n : null
+}
+
+function parseContentLength(header: string | null): number | null {
+  if (!header || !/^\d+$/.test(header.trim())) return null
+  const n = Number(header.trim())
+  return Number.isFinite(n) && n >= 0 ? n : null
+}
+
+async function readResponseBody(res: Response): Promise<{ data: Buffer; complete: boolean }> {
+  const expected = parseContentLength(res.headers.get('content-length'))
+  if (!res.body) {
+    let data = Buffer.alloc(0)
+    try {
+      data = Buffer.from(await res.arrayBuffer())
+    } catch {}
+    return { data, complete: expected === null || data.length >= expected }
+  }
+  const reader = res.body.getReader()
+  const chunks: Buffer[] = []
+  let complete = true
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value && value.length > 0) chunks.push(Buffer.from(value))
+    }
+  } catch {
+    // A dropped connection mid-body still leaves us the bytes already read;
+    // the retry loop resumes from this prefix with HTTP Range.
+    complete = false
+  } finally {
+    try {
+      await reader.cancel()
+    } catch {}
+  }
+  const data = Buffer.concat(chunks)
+  if (expected !== null && data.length < expected) complete = false
+  return { data, complete }
+}
+
+function writeMediaFileSecure(outPath: string, data: Buffer): void {
+  const tmp = `${outPath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
+  fs.writeFileSync(tmp, data, { mode: 0o600 })
+  fs.renameSync(tmp, outPath)
+  try {
+    fs.chmodSync(outPath, 0o600)
+  } catch {}
+}
+
 export async function downloadInboundMedia(
   item: WeixinMessageItem,
   inboundDir: string,
   cdnBaseUrl = DEFAULT_CDN_BASE_URL,
-  fetchFn: FetchLike = fetch
+  fetchFn: FetchLike = fetch,
+  opts: MediaDownloadOptions = {}
 ): Promise<DownloadedMedia | null> {
-  await fsp.mkdir(inboundDir, { recursive: true, mode: 0o700 })
-  const stamp = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
+  const target = resolveInboundMedia(item, cdnBaseUrl)
+  if (!target) return null
 
-  if (item.type === MessageItemType.IMAGE && item.image_item?.media) {
-    const img = item.image_item
-    const url =
-      img.media.full_url ||
-      (img.media.encrypt_query_param
-        ? `${cdnBaseUrl}/download?encrypted_query_param=${encodeURIComponent(img.media.encrypt_query_param)}`
-        : null)
-    if (!url) return null
-    const res = await fetchFn(url)
-    if (!res.ok) throw new Error(`Image CDN download HTTP ${res.status}`)
-    let buf: Buffer = Buffer.from(await res.arrayBuffer())
-    const aesKeyB64 = img.aeskey
-      ? Buffer.from(img.aeskey, 'hex').toString('base64')
-      : img.media.aes_key
-    if (aesKeyB64) {
-      buf = decryptAesEcb(buf, parseAesKey(aesKeyB64))
+  await fsp.mkdir(inboundDir, { recursive: true, mode: 0o700 })
+  try {
+    fs.chmodSync(inboundDir, 0o700)
+  } catch {}
+  const stamp = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
+  const maxAttempts = Math.max(1, opts.maxAttempts ?? DEFAULT_DOWNLOAD_MAX_ATTEMPTS)
+  const baseDelay = Math.max(0, opts.retryBaseDelayMs ?? 500)
+  const maxBytes = opts.maxBytes ?? MEDIA_MAX_BYTES
+  const sleepFn = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+
+  let ciphertext = Buffer.alloc(0)
+  let total: number | null = null
+  let lastErr = 'no attempt'
+  let completeOk = false
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const headers: Record<string, string> = {}
+      if (ciphertext.length > 0) headers.Range = `bytes=${ciphertext.length}-`
+      const res = await fetchFn(
+        target.url,
+        Object.keys(headers).length > 0 ? { headers } : undefined
+      )
+      if (res.status === 416 && ciphertext.length > 0) {
+        completeOk = true
+        lastErr = 'ok'
+        break
+      }
+      if (!res.ok) {
+        lastErr = `HTTP ${res.status}`
+        try {
+          await res.arrayBuffer()
+        } catch {}
+        throw new Error(lastErr)
+      }
+      const crTotal = parseContentRangeTotal(res.headers.get('content-range'))
+      const cl = parseContentLength(res.headers.get('content-length'))
+      if (crTotal !== null) total = crTotal
+      else if (cl !== null) total = res.status === 206 ? ciphertext.length + cl : cl
+      if (total !== null && total > maxBytes) {
+        throw new MediaDownloadFatalError(`media too large: ${total} > ${maxBytes}`)
+      }
+      const body = await readResponseBody(res)
+      if (res.status === 206 && ciphertext.length > 0) {
+        ciphertext = Buffer.concat([ciphertext, body.data])
+      } else {
+        ciphertext = body.data
+      }
+      if (ciphertext.length > maxBytes) {
+        throw new MediaDownloadFatalError(`media too large: ${ciphertext.length} > ${maxBytes}`)
+      }
+      lastErr = body.complete ? 'ok' : `short read ${ciphertext.length}/${total ?? '?'}`
+      if (total !== null && ciphertext.length >= total) {
+        completeOk = true
+        break
+      }
+      if (body.complete && ciphertext.length > 0 && total === null) {
+        completeOk = true
+        break
+      }
+      if (body.complete && ciphertext.length === 0) {
+        lastErr = 'empty response'
+      }
+    } catch (err) {
+      if (err instanceof MediaDownloadFatalError) throw err
+      if (err instanceof Error) {
+        lastErr = `${err.name}: ${err.message}`
+      } else {
+        lastErr = String(err)
+      }
     }
-    const outPath = path.join(inboundDir, `img-${stamp}${guessImageExt(buf)}`)
-    fs.writeFileSync(outPath, buf, { mode: 0o600 })
+    if (attempt < maxAttempts) {
+      await sleepFn(baseDelay * 2 ** (attempt - 1))
+    }
+  }
+
+  if (total !== null && ciphertext.length < total) {
+    throw new Error(
+      `incomplete download after ${maxAttempts} attempts: ${ciphertext.length}/${total} (${lastErr})`
+    )
+  }
+  if (ciphertext.length === 0) {
+    throw new Error(`empty download after ${maxAttempts} attempts (${lastErr})`)
+  }
+  if (!completeOk && total === null) {
+    throw new Error(`incomplete download after ${maxAttempts} attempts (${lastErr})`)
+  }
+
+  let plaintext = ciphertext
+  if (target.keyBase64) {
+    try {
+      plaintext = decryptAesEcb(ciphertext, parseAesKey(target.keyBase64))
+    } catch (err) {
+      throw new Error(`media decrypt failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  if (target.kind === 'image') {
+    const outPath = path.join(inboundDir, `img-${stamp}${guessImageExt(plaintext)}`)
+    writeMediaFileSecure(outPath, plaintext)
     return { kind: 'image', path: outPath }
   }
-
-  if (item.type === MessageItemType.FILE && item.file_item?.media) {
-    const f = item.file_item
-    const url =
-      f.media.full_url ||
-      (f.media.encrypt_query_param
-        ? `${cdnBaseUrl}/download?encrypted_query_param=${encodeURIComponent(f.media.encrypt_query_param)}`
-        : null)
-    if (!url || !f.media.aes_key) return null
-    const res = await fetchFn(url)
-    if (!res.ok) throw new Error(`File CDN download HTTP ${res.status}`)
-    const buf = decryptAesEcb(Buffer.from(await res.arrayBuffer()), parseAesKey(f.media.aes_key))
-    const safeName = (f.file_name || 'attachment.bin').replace(/[\\/]/g, '_')
+  if (target.kind === 'file') {
+    const safeName = (target.fileName || 'attachment.bin').replace(/[\\/]/g, '_')
     const outPath = path.join(inboundDir, `${stamp}-${safeName}`)
-    fs.writeFileSync(outPath, buf, { mode: 0o600 })
-    return { kind: 'file', path: outPath, fileName: f.file_name }
+    writeMediaFileSecure(outPath, plaintext)
+    return { kind: 'file', path: outPath, ...(target.fileName ? { fileName: target.fileName } : {}) }
   }
-
-  if (item.type === MessageItemType.VIDEO && item.video_item?.media) {
-    const v = item.video_item
-    const url =
-      v.media.full_url ||
-      (v.media.encrypt_query_param
-        ? `${cdnBaseUrl}/download?encrypted_query_param=${encodeURIComponent(v.media.encrypt_query_param)}`
-        : null)
-    if (!url || !v.media.aes_key) return null
-    const res = await fetchFn(url)
-    if (!res.ok) throw new Error(`Video CDN download HTTP ${res.status}`)
-    const buf = decryptAesEcb(Buffer.from(await res.arrayBuffer()), parseAesKey(v.media.aes_key))
-    const outPath = path.join(inboundDir, `vid-${stamp}.mp4`)
-    fs.writeFileSync(outPath, buf, { mode: 0o600 })
-    return { kind: 'video', path: outPath }
-  }
-
-  return null
+  const outPath = path.join(inboundDir, `vid-${stamp}.mp4`)
+  writeMediaFileSecure(outPath, plaintext)
+  return { kind: 'video', path: outPath }
 }
 
 export function extractMessageContent(msg: WeixinMessage): ExtractedMessageContent {
   const texts: string[] = []
   let quoteSummary = ''
   const mediaItems: WeixinMessageItem[] = []
+  let quoteRef: ExtractedQuoteRef | undefined
 
   for (const item of msg.item_list ?? []) {
     if (item.ref_msg) {
+      const ref = item.ref_msg
       const parts: string[] = []
-      if (item.ref_msg.title?.trim()) parts.push(item.ref_msg.title.trim())
-      if (item.ref_msg.message_item?.text_item?.text) {
-        parts.push(item.ref_msg.message_item.text_item.text)
+      if (ref.title?.trim()) parts.push(ref.title.trim())
+      const refText = ref.message_item?.text_item?.text
+      if (refText) parts.push(refText)
+      const refMsgId = ref.message_item?.msg_id ?? ref.msg_id
+      const refSvrId = ref.svr_id
+      const fragment =
+        ref.partial_text && (ref.partial_text.start || ref.partial_text.end)
+          ? { start: ref.partial_text.start, end: ref.partial_text.end }
+          : undefined
+      if (parts.length === 0 && fragment) {
+        const fragmentText = [fragment.start, fragment.end].filter(Boolean).join(' … ')
+        if (fragmentText) parts.push(`[选段] ${fragmentText}`)
       }
       if (parts.length) quoteSummary = parts.join(' | ')
+      quoteRef = {
+        ...(refMsgId !== undefined && refMsgId !== null ? { msgId: String(refMsgId) } : {}),
+        ...(refSvrId !== undefined && refSvrId !== null ? { svrId: String(refSvrId) } : {}),
+        ...(ref.title?.trim() ? { title: ref.title.trim() } : {}),
+        ...(refText ? { text: refText } : {}),
+        ...(fragment ? { fragment } : {})
+      }
     }
     if (item.type === MessageItemType.TEXT && item.text_item?.text != null) {
       texts.push(String(item.text_item.text))
@@ -815,5 +1150,10 @@ export function extractMessageContent(msg: WeixinMessage): ExtractedMessageConte
     }
   }
 
-  return { text: texts.join('\n').trim(), quoteSummary, mediaItems }
+  return {
+    text: texts.join('\n').trim(),
+    quoteSummary,
+    mediaItems,
+    ...(quoteRef ? { quoteRef } : {})
+  }
 }
