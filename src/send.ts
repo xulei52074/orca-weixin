@@ -220,8 +220,9 @@ async function sendOneTextChunk(
         error: errorText(err),
         elapsed_ms: Date.now() - startedAt
       })
-      if (err instanceof StateFileCorruptError) throw new SendLedgerError(`LEDGER_CORRUPT: ${err.message}`)
-      throw new SendLedgerError(`LEDGER_WRITE_FAILED: ${errorText(err)}`)
+      // The message already reached WeChat; never fail the send because a local
+      // ledger write failed (the next retry reuses this client_id via the intent).
+      process.stderr.write(`[orca-weixin] warning: send-ledger mark sent failed: ${errorText(err)}\n`)
     }
     store.appendSendAudit({
       ts: Date.now(),

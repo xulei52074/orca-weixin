@@ -542,12 +542,25 @@ export class WeixinBridgeService {
       if (live) return { handle: configured, source: 'config', terminals }
     }
     const byTitle = terminals.find((t) => t.connected && /wechat|weixin|claw|bridge/i.test(t.title))
-    if (byTitle) return { handle: byTitle.handle, source: 'auto', terminals }
+    if (byTitle) {
+      // Self-heal a stale/dead configured handle: remember the live terminal we
+      // actually dispatch from so later orchestration calls use it too.
+      try {
+        if (this.store.getConfig().terminalHandle !== byTitle.handle) {
+          this.store.saveConfig({ terminalHandle: byTitle.handle })
+        }
+      } catch (err) {
+        this.log(`persist sender handle failed: ${String(err)}`)
+      }
+      return { handle: byTitle.handle, source: 'auto', terminals }
+    }
     return { handle: null, source: 'none', terminals }
   }
 
   private requireSenderHandle(): string {
-    const first = this.resolveSenderHandle()
+    // Always re-check live terminals before dispatch: Orca may replace terminals
+    // and leave the previously configured handle stale.
+    const first = this.resolveSenderHandle(true)
     if (first.handle) return first.handle
     // Nothing live: recreate the dedicated bridge terminal this plugin owns.
     const created = this.ensureSenderTerminal(first.terminals)
@@ -1564,7 +1577,7 @@ export class WeixinBridgeService {
         fallbackText,
         '',
         '---',
-        `_说明：请务必使用 \`orca orchestration reply --id <本消息id> --body <回答>\`（多行内容可先写临时文件再用 \`--body-file\`）回传给发起方，桥接进程会自动推送到主人微信；如需发送图片/文件附件，请执行 \`node "${this.cliPath}" send --to "${fromUserId}" --text-file <文件> --file <附件路径>\`。_`
+        `_说明：回传主人微信请优先使用 \`orca orchestration reply --id <本消息id> --body <回答>\`（多行内容可先写临时文件再用 \`--body-file\`），桥接进程会自动推送到微信。若该命令失败（如 \`terminal_not_found\`、mailbox 不可用或 \`no_active_sender_terminal\`），**立即**改用内置 CLI 兜底（不要重复尝试同一条 orchestration reply）：\`node "${this.cliPath}" send --req <本消息id> --to "${fromUserId}" --text-file <文件> --bot "${targetBot}"\`（文本较长先写临时文件；\`--req\` 以 \`reply:<本消息id>\` 幂等去重，重试不会重复发送）。如需发送图片/文件附件，请执行 \`node "${this.cliPath}" send --to "${fromUserId}" --text-file <文件> --file <附件路径>\`。_`
       ]
     } else {
       const fwdFile = this.store.filePath(
@@ -1597,8 +1610,8 @@ export class WeixinBridgeService {
         '**转发与回传步骤**：',
         `1. 立即执行以下命令将问题转交 **${targetBot}**：`,
         `   \`orca orchestration send --to "bot:${targetBot}" --type question --subject ${JSON.stringify(subjectShort)} --body-file "${fwdFile}"\``,
-        `   然后本轮使用 \`orca orchestration reply --id <本消息id> --body "已转交 **${targetBot}** 处理，等待回复…"\` 回复即可结束本轮。`,
-        `2. 当 **${targetBot}** 回复唤醒你后：提取其回复正文，在最前面加上 \`【${targetBot}】\\n\` 写入临时文件，运行 \`node "${this.cliPath}" send --to "${fromUserId}" --text-file <临时文件>\` 发回主人微信。`
+        `   然后本轮使用 \`orca orchestration reply --id <本消息id> --body "已转交 **${targetBot}** 处理，等待回复…"\` 回复即可结束本轮；若该命令失败（如 \`terminal_not_found\`、mailbox 不可用），**立即**改用内置 CLI 兜底：\`node "${this.cliPath}" send --req <本消息id> --to "${fromUserId}" --text-file <文件> --bot "${entryBot}"\`。`,
+        `2. 当 **${targetBot}** 回复唤醒你后：提取其回复正文，在最前面加上 \`【${targetBot}】\\n\` 写入临时文件，运行 \`node "${this.cliPath}" send --to "${fromUserId}" --text-file <临时文件> --bot "${targetBot}"\` 发回主人微信；如需发送附件可追加 \`--file <附件路径>\`。`
       ]
     }
 

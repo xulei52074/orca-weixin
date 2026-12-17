@@ -188,12 +188,18 @@ test('resolveSenderHandle enforces env -> live connected config -> bridge title 
       const disconnectedRes = bridge.resolveSenderHandle(true)
       assert.equal(disconnectedRes.handle, 'term_live_bridge')
       assert.equal(disconnectedRes.source, 'auto')
+      assert.equal(
+        bridge.store.getConfig().terminalHandle,
+        'term_live_bridge',
+        'live title-matched handle should be persisted to self-heal a dead handle'
+      )
 
       // 4. Orphaned configured handle is also rejected
       bridge.store.saveConfig({ terminalHandle: 'term_orphaned' })
       const orphanedRes = bridge.resolveSenderHandle(true)
       assert.equal(orphanedRes.handle, 'term_live_bridge')
       assert.equal(orphanedRes.source, 'auto')
+      assert.equal(bridge.store.getConfig().terminalHandle, 'term_live_bridge')
 
       // 5. When terminal list succeeds with 0 terminals (e.g. after Orca restart),
       //    stale configured handle must NOT be trusted so auto-create can run.
@@ -375,6 +381,10 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
 
       assert.equal(sentPrompts.length, 1)
       assert.match(sentPrompts[0], /orca orchestration reply --id/, 'prompt should instruct bot to use orchestration reply')
+      assert.match(sentPrompts[0], /terminal_not_found/, 'prompt should explain orchestration reply failure fallback')
+      assert.match(sentPrompts[0], /send --req <本消息id>/, 'prompt should include CLI --req fallback')
+      assert.match(sentPrompts[0], /--text-file/, 'prompt should keep CLI attachment usage')
+      assert.match(sentPrompts[0], /--file/, 'prompt should keep attachment CLI usage')
 
       assert.deepEqual(sentWeixin, [
         {

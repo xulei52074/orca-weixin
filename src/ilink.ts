@@ -998,7 +998,7 @@ export async function downloadInboundMedia(
   const maxBytes = opts.maxBytes ?? MEDIA_MAX_BYTES
   const sleepFn = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
 
-  let ciphertext = Buffer.alloc(0)
+  let ciphertext: Buffer = Buffer.alloc(0)
   let total: number | null = null
   let lastErr = 'no attempt'
   let completeOk = false
@@ -1076,7 +1076,7 @@ export async function downloadInboundMedia(
     throw new Error(`incomplete download after ${maxAttempts} attempts (${lastErr})`)
   }
 
-  let plaintext = ciphertext
+  let plaintext: Buffer = ciphertext
   if (target.keyBase64) {
     try {
       plaintext = decryptAesEcb(ciphertext, parseAesKey(target.keyBase64))

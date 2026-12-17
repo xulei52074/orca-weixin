@@ -146,6 +146,206 @@ test('CLI send uses the intent ledger, tokenless context_token fallback, audit l
   }
 })
 
+test('CLI send --req maps to reply:<reqId> ledger key, reuses client_id after network ambiguity, and dedupes retries', async () => {
+  const stateDir = tempDir('weixin-cli-req-')
+  const requests: Array<Record<string, any>> = []
+  let failFirst = true
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c) => chunks.push(Buffer.from(c)))
+    req.on('end', () => {
+      if (req.url?.includes('ilink/bot/sendmessage')) {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'))
+        requests.push(body)
+        if (failFirst) {
+          failFirst = false
+          // Simulate an ambiguous network failure after the request was sent.
+          req.socket.destroy()
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ret: 0, message_id: `m-req-${requests.length}` }))
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ret: 0 }))
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address()
+  const port = typeof addr === 'object' && addr ? addr.port : 0
+  try {
+    const baseUrl = `http://127.0.0.1:${port}`
+    fs.writeFileSync(
+      path.join(stateDir, 'account.json'),
+      JSON.stringify({
+        accountId: 'acc-req',
+        botToken: 'tok-req',
+        baseUrl,
+        cdnBaseUrl: baseUrl,
+        ownerUserId: 'owner',
+        savedAt: new Date().toISOString()
+      }),
+      { mode: 0o600 }
+    )
+    fs.writeFileSync(path.join(stateDir, 'context-tokens.json'), JSON.stringify({ owner: 'ctx' }), {
+      mode: 0o600
+    })
+    fs.writeFileSync(
+      path.join(stateDir, 'pending-reqs.json'),
+      JSON.stringify({
+        req_cli_1: { botName: 'Entry', explicit: false, fromUserId: 'owner', createdAt: Date.now() }
+      }),
+      { mode: 0o600 }
+    )
+
+    const args = ['send', '--req', 'req_cli_1', '--to', 'owner', '--text', 'hello req']
+    const first = await runCli(args, stateDir)
+    assert.equal(first.status, 1)
+    assert.match(first.stderr, /SEND_ERROR/)
+    assert.equal(requests.length, 1)
+    const firstClientId = requests[0].msg.client_id
+
+    const ledgerPath = path.join(stateDir, 'send-ledger.json')
+    const ledgerAfterFail = JSON.parse(fs.readFileSync(ledgerPath, 'utf-8'))
+    assert.equal(ledgerAfterFail['reply:req_cli_1'].status, 'intent')
+    assert.equal(ledgerAfterFail['reply:req_cli_1'].client_id, firstClientId)
+    assert.equal('req_cli_1' in ledgerAfterFail, false, 'ledger key must be reply:<reqId>')
+
+    const second = await runCli(args, stateDir)
+    assert.equal(second.status, 0, second.stderr)
+    assert.match(second.stdout, /OK sent to owner/)
+    assert.equal(requests.length, 2)
+    assert.equal(requests[1].msg.client_id, firstClientId, 'retry must reuse the same client_id')
+    const ledgerAfterOk = JSON.parse(fs.readFileSync(ledgerPath, 'utf-8'))
+    assert.equal(ledgerAfterOk['reply:req_cli_1'].status, 'sent')
+    const delivered = JSON.parse(fs.readFileSync(path.join(stateDir, 'delivered-reqs.json'), 'utf-8'))
+    assert.ok(delivered.req_cli_1)
+    const pending = JSON.parse(fs.readFileSync(path.join(stateDir, 'pending-reqs.json'), 'utf-8'))
+    assert.equal('req_cli_1' in pending, false)
+
+    const third = await runCli(args, stateDir)
+    assert.equal(third.status, 0, third.stderr)
+    assert.match(third.stdout, /SEND_ALREADY_SENT/)
+    assert.equal(requests.length, 2, 'deduped retry must not hit the network again')
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    fs.rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+test('CLI send exits 0 and reports OK when post-send local state writes fail', async () => {
+  const stateDir = tempDir('weixin-cli-statefail-')
+  let requests = 0
+  let chmodDir: string | null = null
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c) => chunks.push(Buffer.from(c)))
+    req.on('end', () => {
+      if (req.url?.includes('ilink/bot/sendmessage')) {
+        requests += 1
+        if (chmodDir) {
+          try {
+            fs.chmodSync(chmodDir, 0o500)
+          } catch {}
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ret: 0, message_id: `m-state-${requests}` }))
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ret: 0 }))
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address()
+  const port = typeof addr === 'object' && addr ? addr.port : 0
+  const baseUrl = `http://127.0.0.1:${port}`
+  const writeAccount = (): void => {
+    fs.writeFileSync(
+      path.join(stateDir, 'account.json'),
+      JSON.stringify({
+        accountId: 'acc-state',
+        botToken: 'tok-state',
+        baseUrl,
+        cdnBaseUrl: baseUrl,
+        ownerUserId: 'owner',
+        savedAt: new Date().toISOString()
+      }),
+      { mode: 0o600 }
+    )
+    fs.writeFileSync(path.join(stateDir, 'context-tokens.json'), JSON.stringify({ owner: 'ctx' }), {
+      mode: 0o600
+    })
+  }
+  try {
+    writeAccount()
+    // Make every post-send side file unwritable (directories reject file writes),
+    // while the pre-send ledger write still succeeds.
+    fs.mkdirSync(path.join(stateDir, 'activity.json'))
+    fs.mkdirSync(path.join(stateDir, 'send-audit.jsonl'))
+    fs.mkdirSync(path.join(stateDir, 'delivered-reqs.json'))
+    const result = await runCli(
+      ['send', '--req', 'req_state_1', '--to', 'owner', '--text', 'state fail', '--bot', 'Entry'],
+      stateDir
+    )
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(result.stdout, /OK sent to owner/)
+    assert.match(result.stderr, /warning: activity write failed/)
+    assert.match(result.stderr, /warning: send-audit write failed/)
+    assert.match(result.stderr, /warning: delivered-reqs write failed/)
+    assert.equal(requests, 1)
+    const ledger = JSON.parse(fs.readFileSync(path.join(stateDir, 'send-ledger.json'), 'utf-8'))
+    assert.equal(ledger['reply:req_state_1'].status, 'sent')
+
+    if (process.platform !== 'win32') {
+      const stateDir2 = tempDir('weixin-cli-ledgerfail-')
+      try {
+        fs.writeFileSync(
+          path.join(stateDir2, 'account.json'),
+          JSON.stringify({
+            accountId: 'acc-state2',
+            botToken: 'tok-state2',
+            baseUrl,
+            cdnBaseUrl: baseUrl,
+            ownerUserId: 'owner',
+            savedAt: new Date().toISOString()
+          }),
+          { mode: 0o600 }
+        )
+        fs.writeFileSync(path.join(stateDir2, 'context-tokens.json'), JSON.stringify({ owner: 'ctx' }), {
+          mode: 0o600
+        })
+        chmodDir = stateDir2
+        const result2 = await runCli(
+          ['send', '--req', 'req_state_2', '--to', 'owner', '--text', 'ledger fail'],
+          stateDir2
+        )
+        assert.equal(result2.status, 0, result2.stderr)
+        assert.match(result2.stdout, /OK sent to owner/)
+        assert.match(result2.stderr, /warning: send-ledger \(mark sent\) write failed/)
+        assert.match(result2.stderr, /warning: quote-cache write failed/)
+        assert.equal(requests, 2)
+      } finally {
+        chmodDir = null
+        try {
+          fs.chmodSync(stateDir2, 0o700)
+        } catch {}
+        for (const name of fs.readdirSync(stateDir2)) {
+          const p = path.join(stateDir2, name)
+          try {
+            fs.chmodSync(p, 0o700)
+          } catch {}
+        }
+        fs.rmSync(stateDir2, { recursive: true, force: true })
+      }
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    fs.rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
 test('CLI health, stats, preflight, prune-media, and watchdog report expected exit codes and outputs', async () => {
   const stateDir = tempDir('weixin-cli-ops-')
   try {

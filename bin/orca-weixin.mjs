@@ -5,7 +5,7 @@
  * using the shared ~/.orca-weixin/ state directory.
  *
  * Usage:
- *   node bin/orca-weixin.mjs send --text-file /tmp/reply.txt [--file /path/to/img.png] [--to <userId>] [--req <reqId>]
+ *   node bin/orca-weixin.mjs send --text-file /tmp/reply.txt [--file /path/to/img.png] [--to <userId>] [--req <reqId>] [--bot <label>]
  *   node bin/orca-weixin.mjs send --text "Hello from Orca" [--file /path/to/doc.pdf]
  *   node bin/orca-weixin.mjs status
  *   node bin/orca-weixin.mjs logout
@@ -243,6 +243,14 @@ function appendSendAudit(entry) {
         fs.chmodSync(SEND_AUDIT_FILE, 0o600);
       } catch {}
     }
+  } catch (err) {
+    warnStateWrite("send-audit", err);
+  }
+}
+
+function warnStateWrite(what, err) {
+  try {
+    process.stderr.write(`[orca-weixin] warning: ${what} write failed: ${err?.message || String(err)}\n`);
   } catch {}
 }
 
@@ -362,7 +370,9 @@ async function upsertQuoteEntries(entries, svrMap) {
       }
       writeJsonSecure(QUOTE_CACHE_FILE, trimQuoteCache(cache));
     });
-  } catch {}
+  } catch (err) {
+    warnStateWrite("quote-cache", err);
+  }
 }
 
 function buildBaseInfo() {
@@ -572,12 +582,16 @@ async function sendMedia(
 }
 
 function appendActivity(entry) {
-  const list = readJson(ACTIVITY_FILE, []);
-  const item = {
-    id: `act-${Date.now()}-${Math.random().toString(16).slice(2, 7)}`,
-    ...entry,
-  };
-  writeJsonSecure(ACTIVITY_FILE, [item, ...(Array.isArray(list) ? list : [])].slice(0, 50));
+  try {
+    const list = readJson(ACTIVITY_FILE, []);
+    const item = {
+      id: `act-${Date.now()}-${Math.random().toString(16).slice(2, 7)}`,
+      ...entry,
+    };
+    writeJsonSecure(ACTIVITY_FILE, [item, ...(Array.isArray(list) ? list : [])].slice(0, 50));
+  } catch (err) {
+    warnStateWrite("activity", err);
+  }
 }
 
 function mediaKindForPath(filePath) {
@@ -605,7 +619,7 @@ async function cmdSend(args) {
   let textFile = "";
   let reqId = "";
   let botLabel = "CLI";
-  let key = "";
+  let explicitKey = "";
   const files = [];
 
   for (let i = 0; i < args.length; i++) {
@@ -615,7 +629,7 @@ async function cmdSend(args) {
     else if (a === "--text-file") textFile = args[++i] || "";
     else if (a === "--req") reqId = args[++i] || "";
     else if (a === "--bot") botLabel = args[++i] || "CLI";
-    else if (a === "--key") key = args[++i] || "";
+    else if (a === "--key") explicitKey = args[++i] || "";
     else if (a === "--file") files.push(args[++i] || "");
   }
 
@@ -651,12 +665,25 @@ async function cmdSend(args) {
     throw new Error("SEND_TEXT_LOOKS_LIKE_FLAG: refusing to send flag-like text");
   }
 
+  // Local state writes after a successful network send are best-effort, so fail
+  // fast here (before any message can reach WeChat) if the state dir is unusable.
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+    fs.accessSync(STATE_DIR, fs.constants.W_OK);
+  } catch (err) {
+    throw new Error(`STATE_DIR_NOT_WRITABLE: cannot write ${STATE_DIR}: ${err?.message || err}`);
+  }
+
+  // `--req` replies share the bridge forwarder's ledger key (`reply:<reqId>`), so
+  // CLI fallback and the bridge never double-send the same reply.
+  const ledgerKey = explicitKey || (reqId ? `reply:${reqId}` : "");
+
   let sentCount = 0;
   let skippedCount = 0;
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    const itemKey = key ? (items.length === 1 ? key : `${key}-${i + 1}`) : "";
+    const itemKey = ledgerKey ? (items.length === 1 ? ledgerKey : `${ledgerKey}-${i + 1}`) : "";
     const direction = item.kind === "file" ? "media" : "send";
     const doSend = (clientId) => {
       if (item.kind === "text") {
@@ -745,15 +772,7 @@ async function cmdSend(args) {
         try {
           markSendLedgerSent(itemKey, intent.clientId);
         } catch (err) {
-          appendSendAudit({
-            direction,
-            to,
-            client_id: intent.clientId,
-            result: "ledger_error",
-            error: String(err?.message || err),
-            elapsed_ms: Date.now() - startedAt,
-          });
-          throw new Error(`LEDGER_WRITE_FAILED: ${err?.message || err}`);
+          warnStateWrite("send-ledger (mark sent)", err);
         }
         appendSendAudit({
           direction,
@@ -798,29 +817,41 @@ async function cmdSend(args) {
   }
 
   if (reqId) {
-    const delivered = readJson(DELIVERED_REQS_FILE, {});
-    delivered[reqId] = Date.now();
-    writeJsonSecure(DELIVERED_REQS_FILE, delivered);
-    const pending = readJson(PENDING_REQS_FILE, {});
-    if (pending && reqId in pending) {
-      delete pending[reqId];
-      writeJsonSecure(PENDING_REQS_FILE, pending);
+    try {
+      const delivered = readJson(DELIVERED_REQS_FILE, {});
+      delivered[reqId] = Date.now();
+      writeJsonSecure(DELIVERED_REQS_FILE, delivered);
+    } catch (err) {
+      warnStateWrite("delivered-reqs", err);
+    }
+    try {
+      const pending = readJson(PENDING_REQS_FILE, {});
+      if (pending && reqId in pending) {
+        delete pending[reqId];
+        writeJsonSecure(PENDING_REQS_FILE, pending);
+      }
+    } catch (err) {
+      warnStateWrite("pending-reqs", err);
     }
   }
 
-  const typingTickets = readJson(TYPING_TICKETS_FILE, {});
-  if (typingTickets[to]) {
-    await apiPost(
-      baseUrl,
-      "ilink/bot/sendtyping",
-      {
-        ilink_user_id: to,
-        typing_ticket: typingTickets[to],
-        status: TypingStatus.CANCEL,
-        base_info: buildBaseInfo(),
-      },
-      account.botToken,
-    ).catch(() => {});
+  try {
+    const typingTickets = readJson(TYPING_TICKETS_FILE, {});
+    if (typingTickets[to]) {
+      await apiPost(
+        baseUrl,
+        "ilink/bot/sendtyping",
+        {
+          ilink_user_id: to,
+          typing_ticket: typingTickets[to],
+          status: TypingStatus.CANCEL,
+          base_info: buildBaseInfo(),
+        },
+        account.botToken,
+      ).catch(() => {});
+    }
+  } catch (err) {
+    warnStateWrite("typing-cancel", err);
   }
 
   appendActivity({
@@ -1409,7 +1440,7 @@ function printHelp() {
   console.log(`orca-weixin CLI helper (state dir: ${STATE_DIR})
 
 Usage:
-  node bin/orca-weixin.mjs send --text-file <file> [--file <attachment>]... [--to <userId>] [--req <reqId>] [--key <id>]
+  node bin/orca-weixin.mjs send --text-file <file> [--file <attachment>]... [--to <userId>] [--req <reqId>] [--key <id>] [--bot <label>]
   node bin/orca-weixin.mjs send --text "<message>" [--file <attachment>]...
   node bin/orca-weixin.mjs status
   node bin/orca-weixin.mjs pending
