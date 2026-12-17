@@ -102,7 +102,7 @@ declare module 'orca' {
     'weixin.qr.cancel': { output: WeixinSnapshot }
     'weixin.daemon.start': { output: WeixinSnapshot }
     'weixin.daemon.stop': { output: WeixinSnapshot }
-    'weixin.daemon.drain': { input?: { timeoutMs?: number }; output: DrainResponse }
+    'weixin.daemon.drain': { input: { timeoutMs?: number } | undefined; output: DrainResponse }
     'weixin.daemon.restart': { output: WeixinSnapshot }
     'weixin.pending': { output: { pending: PendingReplyInfo[]; pendingReqsFile: string } }
     'weixin.account.logout': { output: WeixinSnapshot }

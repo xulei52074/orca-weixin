@@ -226,6 +226,9 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
 
     const bridge = new WeixinBridgeService({
       stateDir: root,
+      // Keep this test focused on unified routing/reply forwarding (coalescing
+      // has dedicated coverage in hardening.test.ts).
+      coalesceWindowMs: 0,
       runOrca(args) {
         calls.push(args)
         if (args[0] === 'bot' && args[1] === 'list') {
@@ -396,6 +399,8 @@ test('direct mode resolves existing subchat ID, creates new subchat titled å¾®ä¿
 
     const bridge = new WeixinBridgeService({
       stateDir: root,
+      // Keep direct routing dispatch immediate for this regression test.
+      coalesceWindowMs: 0,
       runOrca(args) {
         if (args[0] === 'bot' && args[1] === 'list') {
           return JSON.stringify({
@@ -528,6 +533,9 @@ test('dispatch failure writes errors.log, notifies WeChat with readable reason, 
 
     const bridge = new WeixinBridgeService({
       stateDir: root,
+      // Disable burst coalescing here: this test checks per-message dispatch
+      // failure handling and terminal-creation rate limiting.
+      coalesceWindowMs: 0,
       runOrca(args) {
         if (args[0] === 'bot' && args[1] === 'list') {
           return JSON.stringify({ result: { bots: [{ id: 'b1', name: 'Entry' }] } })
@@ -622,6 +630,9 @@ test('drain() waits for loops, flushes ready replies, preserves binding/cursor/p
     const makeBridge = () =>
       new WeixinBridgeService({
         stateDir: root,
+        // This test dispatches q1 and q2 separately to exercise drain PendingReq
+        // ordering, so keep the legacy immediate-dispatch behaviour.
+        coalesceWindowMs: 0,
         runOrca(args) {
           if (args[0] === 'bot' && args[1] === 'list') {
             return JSON.stringify({ result: { bots: [{ id: 'b1', name: 'Entry', agent: 'antigravity' }] } })
@@ -759,4 +770,3 @@ test('drain() waits for loops, flushes ready replies, preserves binding/cursor/p
     }
   })
 })
-

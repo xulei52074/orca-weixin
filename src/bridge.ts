@@ -6,9 +6,11 @@ import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_BASE_URL,
   DEFAULT_CDN_BASE_URL,
+  MessageItemType,
   MessageType,
   STALE_TOKEN_ERRCODE,
   TypingStatus,
+  describeMediaItem,
   downloadInboundMedia,
   extractMessageContent,
   fetchQRCode,
@@ -17,9 +19,13 @@ import {
   notifyStart,
   notifyStop,
   pollQRStatus,
-  sendText,
   sendTyping,
-  type FetchLike
+  type DownloadedMedia,
+  type ExtractedQuoteRef,
+  type FetchLike,
+  type MediaDownloadOptions,
+  type WeixinMessage,
+  type WeixinMessageItem
 } from './ilink'
 import type {
   ConfigUpdateInput,
@@ -37,7 +43,19 @@ import {
   resolveDefaultBotName,
   resolveEntryBotName
 } from './routing'
-import { StateStore, type AccountRecord, type PendingReqEntry, type PendingReqMeta } from './state'
+import {
+  DEFAULT_COALESCE_WINDOW_MS,
+  DEFAULT_POLL_FAILURE_ALERT_MS,
+  resolveQuoteRefFromCache,
+  StateStore,
+  type AccountRecord,
+  type AlertState,
+  type PendingReqEntry,
+  type PendingReqMeta,
+  type PollState,
+  type QuoteCacheEntry
+} from './state'
+import { sendTextWithLedger, type SendTextResult } from './send'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = path.resolve(__dirname, '..')
@@ -166,6 +184,13 @@ export interface WeixinBridgeOptions {
   onStateChange?: (snapshot: WeixinSnapshot) => void
   onNotify?: (title: string, body: string) => void
   onLog?: (message: string) => void
+  /** Quiet window (ms) used to coalesce a burst of owner messages; 0 disables. */
+  coalesceWindowMs?: number
+  /** Continuous poll failure duration (ms) before alerting the owner. */
+  pollFailureAlertMs?: number
+  pollRetryBaseDelayMs?: number
+  pollRetryMaxDelayMs?: number
+  mediaDownloadOptions?: MediaDownloadOptions
 }
 
 export interface StopBridgeOptions {
@@ -177,6 +202,31 @@ export interface DrainBridgeResult {
   snapshot: WeixinSnapshot
   remainingPending: PendingReqEntry[]
   pendingReqsFile: string
+}
+
+interface FailedMedia {
+  label: string
+  error: string
+}
+
+interface InboundBatchItem {
+  msgId: string
+  createdAt: number
+  text: string
+  quoteSummary: string
+  downloaded: DownloadedMedia[]
+  failedMedia: FailedMedia[]
+}
+
+interface InboundBatch {
+  fromUserId: string
+  targetBot: string
+  entryBot: string
+  explicit: boolean
+  routingMode: 'unified' | 'direct'
+  contextToken: string
+  items: InboundBatchItem[]
+  timer: ReturnType<typeof setTimeout> | null
 }
 
 function defaultRunOrca(args: string[], opts: { timeoutMs?: number } = {}): string {
@@ -312,6 +362,11 @@ export class WeixinBridgeService {
   private readonly onStateChange?: (snapshot: WeixinSnapshot) => void
   private readonly onNotify?: (title: string, body: string) => void
   private readonly onLog?: (message: string) => void
+  private readonly coalesceWindowOverride?: number
+  private readonly pollFailureAlertOverride?: number
+  private readonly pollRetryBaseDelayMs: number
+  private readonly pollRetryMaxDelayMs: number
+  private readonly mediaDownloadOptions?: MediaDownloadOptions
 
   private bots: OrcaBotInfo[] = []
   private qr: QrViewState = emptyQrState()
@@ -334,6 +389,7 @@ export class WeixinBridgeService {
   private terminalsLoaded = false
   private lastSenderCreateAt = 0
   private typingTimers = new Map<string, ReturnType<typeof setInterval>>()
+  private inboundBatches = new Map<string, InboundBatch>()
 
   constructor(opts: WeixinBridgeOptions = {}) {
     this.store = new StateStore(opts.stateDir)
@@ -344,6 +400,11 @@ export class WeixinBridgeService {
     this.onStateChange = opts.onStateChange
     this.onNotify = opts.onNotify
     this.onLog = opts.onLog
+    this.coalesceWindowOverride = opts.coalesceWindowMs
+    this.pollFailureAlertOverride = opts.pollFailureAlertMs
+    this.pollRetryBaseDelayMs = Math.max(1, opts.pollRetryBaseDelayMs ?? 2_000)
+    this.pollRetryMaxDelayMs = Math.max(this.pollRetryBaseDelayMs, opts.pollRetryMaxDelayMs ?? 30_000)
+    this.mediaDownloadOptions = opts.mediaDownloadOptions
   }
 
   private log(msg: string): void {
@@ -874,6 +935,11 @@ export class WeixinBridgeService {
         }
         this.store.saveAccount(saved)
         this.cancelQrInternal()
+        this.saveAlertStateSafe({
+          tokenExpiredSince: null,
+          tokenExpiredNotifiedAt: null,
+          tokenExpiredNotified: false
+        })
         this.tokenExpired = false
         this.lastError = null
         this.store.appendActivity({
@@ -956,6 +1022,7 @@ export class WeixinBridgeService {
     this.updatesAbort = updatesAbort
     this.forwarderAbort = forwarderAbort
     this.running = true
+    this.savePollStateNow({ running: true, lastError: null })
 
     this.store.appendActivity({
       timestamp: Date.now(),
@@ -987,6 +1054,12 @@ export class WeixinBridgeService {
       if (this.updatesTask) {
         await this.updatesTask.catch(() => {})
         this.updatesTask = null
+      }
+
+      // Flush any coalesced messages still waiting on their quiet window so a
+      // graceful stop/drain never drops them.
+      if (account?.botToken) {
+        await this.flushAllInboundBatches(account)
       }
 
       // 2. Stop the background reply forwarder loop and wait for any in-flight forward to exit.
@@ -1039,6 +1112,7 @@ export class WeixinBridgeService {
           status: 'ok'
         })
       }
+      this.savePollStateNow({ running: false })
       return this.emit()
     }
 
@@ -1145,6 +1219,449 @@ export class WeixinBridgeService {
         status: TypingStatus.CANCEL,
         fetchFn: this.fetchFn
       }).catch(() => {})
+    }
+  }
+
+  private async sendWeixinText(
+    account: AccountRecord,
+    opts: {
+      to: string
+      text: string
+      contextToken?: string
+      key?: string
+      direction?: string
+    }
+  ): Promise<SendTextResult[]> {
+    const baseUrl = account.baseUrl || DEFAULT_BASE_URL
+    const sent = await sendTextWithLedger({
+      store: this.store,
+      baseUrl,
+      token: account.botToken,
+      to: opts.to,
+      text: opts.text,
+      contextToken: opts.contextToken,
+      fetchFn: this.fetchFn,
+      key: opts.key,
+      direction: opts.direction ?? 'reply'
+    })
+    return sent.results
+  }
+
+  private resolveCoalesceWindowMs(): number {
+    if (typeof this.coalesceWindowOverride === 'number') {
+      return Math.max(0, this.coalesceWindowOverride)
+    }
+    return Math.max(0, this.store.getConfig().coalesceWindowMs ?? DEFAULT_COALESCE_WINDOW_MS)
+  }
+
+  private resolvePollFailureAlertMs(): number {
+    if (typeof this.pollFailureAlertOverride === 'number') {
+      return Math.max(1, this.pollFailureAlertOverride)
+    }
+    return Math.max(
+      1,
+      this.store.getConfig().pollFailureAlertMs ?? DEFAULT_POLL_FAILURE_ALERT_MS
+    )
+  }
+
+  private savePollStateNow(patch: Partial<PollState>): void {
+    try {
+      const current =
+        this.store.loadPollState().state ?? {
+          updatedAt: 0,
+          lastPollAt: null,
+          lastOkAt: null,
+          lastError: null,
+          consecutiveFailures: 0,
+          failingSince: null,
+          running: false
+        }
+      const next: PollState = { ...current, ...patch, updatedAt: Date.now() }
+      this.store.savePollState(next)
+    } catch (err) {
+      this.log(`save poll state failed: ${String(err)}`)
+    }
+  }
+
+  private alertStateCorruptLogged = false
+
+  private readAlertState(): AlertState {
+    const loaded = this.store.loadAlertState()
+    if (loaded.corrupt && !this.alertStateCorruptLogged) {
+      this.alertStateCorruptLogged = true
+      this.writeErrorLog('alertStateCorrupt', new Error('alert-state.json corrupt; preserving file for inspection'))
+    }
+    return loaded.state
+  }
+
+  private saveAlertStateSafe(patch: Partial<AlertState>): void {
+    try {
+      const res = this.store.saveAlertState(patch)
+      if (res.quarantined) {
+        this.log(`quoted corrupt alert-state.json as ${res.quarantined}`)
+      }
+    } catch (err) {
+      this.log(`save alert state failed: ${String(err)}`)
+    }
+  }
+
+  private resolveQuoteSummary(extracted: { quoteSummary: string; quoteRef?: ExtractedQuoteRef }): string {
+    const ref = extracted.quoteRef
+    if (!ref) return extracted.quoteSummary
+    if (ref.text) return extracted.quoteSummary
+    if (ref.msgId && ref.svrId) {
+      this.store.upsertQuoteEntries({}, { [ref.svrId]: ref.msgId })
+    }
+    const loaded = this.store.loadQuoteCache()
+    const hit = resolveQuoteRefFromCache(loaded.cache, ref)
+    if (hit) {
+      const parts: string[] = []
+      if (ref.title) parts.push(ref.title)
+      if (hit.text) parts.push(hit.text)
+      if (hit.media_path && hit.text && !hit.text.includes(hit.media_path)) {
+        parts.push(`附件: ${hit.media_path}`)
+      }
+      if (parts.length > 0) return parts.join(' | ')
+    }
+    if (extracted.quoteSummary) return extracted.quoteSummary
+    if (ref.msgId || ref.svrId) {
+      return `（引用的原消息未在本地缓存中找到，id=${ref.msgId || ref.svrId}）`
+    }
+    return extracted.quoteSummary
+  }
+
+  private cacheTextForMessage(msg: WeixinMessage, extractedText: string): { text: string; kind: string } {
+    const parts: string[] = []
+    let kind = 'text'
+    for (const item of msg.item_list ?? []) {
+      if (item.type === MessageItemType.TEXT) {
+        const txt = item.text_item?.text
+        if (txt) parts.push(String(txt))
+      } else if (item.type === MessageItemType.VOICE) {
+        if (item.voice_item?.text) parts.push(item.voice_item.text)
+        else parts.push('[语音]')
+        if (kind === 'text') kind = 'voice'
+      } else if (
+        item.type === MessageItemType.IMAGE ||
+        item.type === MessageItemType.FILE ||
+        item.type === MessageItemType.VIDEO
+      ) {
+        parts.push(describeMediaItem(item))
+        if (kind === 'text') {
+          kind =
+            item.type === MessageItemType.IMAGE
+              ? 'image'
+              : item.type === MessageItemType.FILE
+                ? 'file'
+                : 'video'
+        }
+      }
+    }
+    if (parts.length > 0) return { text: parts.join('\n'), kind }
+    return { text: extractedText, kind: 'text' }
+  }
+
+  private cacheInboundQuote(
+    msg: WeixinMessage,
+    msgId: string,
+    extractedText: string,
+    downloaded: DownloadedMedia[]
+  ): void {
+    const cacheId = msg.message_id ? String(msg.message_id) : msgId
+    if (!cacheId) return
+    const { text, kind } = this.cacheTextForMessage(msg, extractedText)
+    if (!text) return
+    const entry: QuoteCacheEntry = {
+      text,
+      kind,
+      from: 'user',
+      at: Date.now(),
+      ...(downloaded.length > 0
+        ? {
+            media_path: downloaded[0].path,
+            media_paths: downloaded.map((d) => d.path)
+          }
+        : {})
+    }
+    const svrMap =
+      msg.svr_id && msg.message_id ? { [String(msg.svr_id)]: String(msg.message_id) } : undefined
+    const res = this.store.upsertQuoteEntries({ [cacheId]: entry }, svrMap)
+    if (res.quarantined) this.log(`quote cache corrupt, preserved as ${res.quarantined}`)
+  }
+
+  private cacheBotEcho(msg: WeixinMessage): void {
+    if (!msg.message_id) return
+    const parts: string[] = []
+    let kind = 'text'
+    for (const item of msg.item_list ?? []) {
+      if (item.type === MessageItemType.TEXT) {
+        const txt = item.text_item?.text
+        if (txt) parts.push(String(txt))
+      } else if (
+        item.type === MessageItemType.IMAGE ||
+        item.type === MessageItemType.FILE ||
+        item.type === MessageItemType.VIDEO
+      ) {
+        parts.push(describeMediaItem(item))
+        if (kind === 'text') {
+          kind =
+            item.type === MessageItemType.IMAGE
+              ? 'image'
+              : item.type === MessageItemType.FILE
+                ? 'file'
+                : 'video'
+        }
+      }
+    }
+    const id = String(msg.message_id)
+    const svrMap = msg.svr_id ? { [String(msg.svr_id)]: id } : undefined
+    const entries =
+      parts.length > 0
+        ? {
+            [id]: {
+              text: parts.join('\n'),
+              kind,
+              from: 'bot' as const,
+              at: Date.now()
+            }
+          }
+        : {}
+    const res = this.store.upsertQuoteEntries(entries, svrMap)
+    if (res.quarantined) this.log(`quote cache corrupt, preserved as ${res.quarantined}`)
+  }
+
+  private async ensureTyping(
+    account: AccountRecord,
+    fromUserId: string,
+    contextToken?: string
+  ): Promise<void> {
+    const baseUrl = account.baseUrl || DEFAULT_BASE_URL
+    const token = account.botToken
+    const tickets = this.store.getTypingTickets()
+    if (!tickets[fromUserId]) {
+      const cfgResp = await getConfig({
+        baseUrl,
+        token,
+        ilinkUserId: fromUserId,
+        contextToken,
+        fetchFn: this.fetchFn
+      }).catch(() => null)
+      if (cfgResp?.typing_ticket) {
+        this.store.setTypingTicket(fromUserId, cfgResp.typing_ticket)
+        tickets[fromUserId] = cfgResp.typing_ticket
+      }
+    }
+    if (tickets[fromUserId]) {
+      this.startTypingKeeper(baseUrl, token, fromUserId, tickets[fromUserId])
+    }
+  }
+
+  private scheduleInboundBatch(
+    account: AccountRecord,
+    batch: InboundBatch,
+    item: InboundBatchItem
+  ): void {
+    const windowMs = this.resolveCoalesceWindowMs()
+    if (windowMs <= 0) {
+      const single: InboundBatch = { ...batch, items: [item], timer: null }
+      void this.dispatchInboundBatch(single, account)
+      return
+    }
+    if (batch.timer) clearTimeout(batch.timer)
+    batch.items.push(item)
+    batch.timer = setTimeout(() => {
+      const current = this.inboundBatches.get(batch.fromUserId)
+      if (!current) return
+      current.timer = null
+      void this.flushInboundBatch(batch.fromUserId, account).catch((err) => {
+        this.log(`flush coalesced batch failed: ${String(err)}`)
+      })
+    }, windowMs)
+  }
+
+  private async flushInboundBatch(key: string, account: AccountRecord): Promise<void> {
+    const batch = this.inboundBatches.get(key)
+    if (!batch) return
+    if (batch.timer) {
+      clearTimeout(batch.timer)
+      batch.timer = null
+    }
+    this.inboundBatches.delete(key)
+    await this.dispatchInboundBatch(batch, account)
+  }
+
+  private async flushAllInboundBatches(account?: AccountRecord | null): Promise<void> {
+    const current = this.store.getAccount() ?? account ?? null
+    if (!current?.botToken) {
+      for (const batch of this.inboundBatches.values()) {
+        if (batch.timer) clearTimeout(batch.timer)
+      }
+      this.inboundBatches.clear()
+      return
+    }
+    for (const key of [...this.inboundBatches.keys()]) {
+      await this.flushInboundBatch(key, current)
+    }
+  }
+
+  private async dispatchInboundBatch(batch: InboundBatch, account: AccountRecord): Promise<void> {
+    const items = batch.items
+    if (items.length === 0) return
+    const baseUrl = account.baseUrl || DEFAULT_BASE_URL
+    const token = account.botToken
+    const fromUserId = batch.fromUserId
+    const targetBot = batch.targetBot
+    const entryBot = batch.entryBot
+    const routingMode = batch.routingMode
+    const effectiveText = items
+      .map((it) => it.text)
+      .filter((t) => t.trim().length > 0)
+      .join('\n')
+    const quoteSummaries: string[] = []
+    for (const it of items) {
+      if (it.quoteSummary && !quoteSummaries.includes(it.quoteSummary)) {
+        quoteSummaries.push(it.quoteSummary)
+      }
+    }
+    const downloaded = items.flatMap((it) => it.downloaded)
+    const failedMedia = items.flatMap((it) => it.failedMedia)
+    const firstMsgId = items[0]?.msgId || ''
+    const timeStr = new Date(items[0]?.createdAt || Date.now()).toLocaleString('zh-CN', {
+      timeZone: 'Asia/Shanghai'
+    })
+    const isDirectMode = routingMode === 'direct'
+    const isDirectEntry = isDirectMode || targetBot.toLowerCase() === entryBot.toLowerCase()
+    const attachmentBlocks: string[] = []
+    if (downloaded.length > 0) {
+      attachmentBlocks.push(
+        '附件：\n' +
+          downloaded
+            .map((d) => `- [${d.kind}] ${d.path}${d.fileName ? ` (${d.fileName})` : ''}`)
+            .join('\n')
+      )
+    }
+    if (failedMedia.length > 0) {
+      attachmentBlocks.push(
+        '⚠️ 附件下载失败（未能获取本地文件，请告知主人重新发送或检查网络）：\n' +
+          failedMedia.map((f) => `- ${f.label}：${f.error}`).join('\n')
+      )
+    }
+    const fallbackText = effectiveText
+      ? effectiveText
+      : downloaded.length > 0
+        ? '（请查看上方附件路径）'
+        : failedMedia.length > 0
+          ? '（附件下载失败，详见上方）'
+          : '（请查看上方附件路径）'
+
+    let lines: string[]
+    if (isDirectEntry) {
+      lines = [
+        `📱 **微信消息**（${timeStr}）`,
+        ...quoteSummaries.map((q) => `> 引用：${q}`),
+        ...(attachmentBlocks.length > 0 ? [attachmentBlocks.join('\n')] : []),
+        '',
+        fallbackText,
+        '',
+        '---',
+        `_说明：请务必使用 \`orca orchestration reply --id <本消息id> --body <回答>\`（多行内容可先写临时文件再用 \`--body-file\`）回传给发起方，桥接进程会自动推送到主人微信；如需发送图片/文件附件，请执行 \`node "${this.cliPath}" send --to "${fromUserId}" --text-file <文件> --file <附件路径>\`。_`
+      ]
+    } else {
+      const fwdFile = this.store.filePath(
+        `fwd-${Date.now()}-${Math.random().toString(16).slice(2, 6)}.txt`
+      )
+      const fwdBody = [
+        ...quoteSummaries.map((q) => `[引用内容] ${q}\n`),
+        downloaded.length > 0
+          ? `[微信附件路径]\n${downloaded.map((d) => `- ${d.path}`).join('\n')}\n`
+          : '',
+        failedMedia.length > 0
+          ? `[微信附件下载失败]\n${failedMedia.map((f) => `- ${f.label}: ${f.error}`).join('\n')}\n`
+          : '',
+        effectiveText || (failedMedia.length > 0 ? '（附件下载失败）' : '请查看上方附件并回答。')
+      ]
+        .filter(Boolean)
+        .join('\n')
+      this.store.ensureDirs()
+      fs.writeFileSync(fwdFile, fwdBody, { encoding: 'utf-8', mode: 0o600 })
+
+      const subjectShort = effectiveText ? `微信: ${effectiveText.slice(0, 32)}` : '微信附件提问'
+      lines = [
+        `📱 **微信指定 @${targetBot}**（${timeStr}）`,
+        ...quoteSummaries.map((q) => `> 引用：${q}`),
+        ...(attachmentBlocks.length > 0 ? [attachmentBlocks.join('\n')] : []),
+        '',
+        fallbackText,
+        '',
+        '---',
+        '**转发与回传步骤**：',
+        `1. 立即执行以下命令将问题转交 **${targetBot}**：`,
+        `   \`orca orchestration send --to "bot:${targetBot}" --type question --subject ${JSON.stringify(subjectShort)} --body-file "${fwdFile}"\``,
+        `   然后本轮使用 \`orca orchestration reply --id <本消息id> --body "已转交 **${targetBot}** 处理，等待回复…"\` 回复即可结束本轮。`,
+        `2. 当 **${targetBot}** 回复唤醒你后：提取其回复正文，在最前面加上 \`【${targetBot}】\\n\` 写入临时文件，运行 \`node "${this.cliPath}" send --to "${fromUserId}" --text-file <临时文件>\` 发回主人微信。`
+      ]
+    }
+
+    const msgFile = this.store.filePath(
+      `inbound-prompt-${Date.now()}-${Math.random().toString(16).slice(2, 6)}.txt`
+    )
+    this.store.ensureDirs()
+    fs.writeFileSync(msgFile, lines.join('\n'), { encoding: 'utf-8', mode: 0o600 })
+    try {
+      const { requestId } = this.dispatchToOrca({
+        targetBot,
+        entryBot,
+        bodyFilePath: msgFile,
+        routingMode,
+        subject: effectiveText
+          ? `微信${isDirectEntry ? '' : `(@${targetBot})`}: ${effectiveText.slice(0, 32)}`
+          : '微信附件消息'
+      })
+      if (requestId) {
+        this.trackPendingReq(requestId, {
+          botName: targetBot,
+          explicit: batch.explicit,
+          fromUserId,
+          createdAt: Date.now()
+        })
+      }
+      this.store.appendActivity({
+        timestamp: Date.now(),
+        direction: 'inbound',
+        botName: targetBot,
+        snippet: (effectiveText || `[${downloaded.length + failedMedia.length} 个附件]`).slice(0, 80),
+        status: failedMedia.length > 0 && downloaded.length === 0 ? 'error' : 'ok'
+      })
+      this.emit()
+    } catch (err) {
+      const reason = describeOrcaFailure(err, { bot: targetBot })
+      const logPath = this.writeErrorLog('dispatch', err, {
+        targetBot,
+        entryBot,
+        routingMode,
+        fromUserId
+      })
+      this.log(`Dispatch to Orca failed: ${reason} (detail: ${logPath})`)
+      await this.stopTypingNow(baseUrl, token, fromUserId)
+      this.store.appendActivity({
+        timestamp: Date.now(),
+        direction: 'inbound',
+        botName: targetBot,
+        snippet: `投递失败(${targetBot}): ${reason}`.slice(0, 160),
+        status: 'error'
+      })
+      this.emit()
+      await this.sendWeixinText(account, {
+        to: fromUserId,
+        text: `⚠️ 投递到 Orca (${targetBot}) 失败：${reason}\n\n完整错误已写入 ${logPath}`,
+        contextToken: batch.contextToken,
+        key: `dispatch-fail:${firstMsgId || Date.now()}`,
+        direction: 'reply'
+      }).catch(() => {})
+    } finally {
+      try {
+        fs.unlinkSync(msgFile)
+      } catch {}
     }
   }
 
@@ -1269,11 +1786,142 @@ export class WeixinBridgeService {
     let getUpdatesBuf = this.store.getSyncBuf()
     let nextTimeoutMs = 35_000
     let consecutiveFailures = 0
-    const seenMsgIds = new Set<string>()
+
+    const seenLoaded = this.store.loadSeenIds()
+    const seenSet = new Set<string>(seenLoaded.ids)
+    if (seenLoaded.corrupt) {
+      this.writeErrorLog('seenIdsCorrupt', new Error('seen-ids.json corrupt; preserving file'))
+      this.log('seen-ids.json corrupt; preserving file for inspection')
+    }
+
+    const alertThreshold = this.resolvePollFailureAlertMs()
+    const retryDelay = (failures: number): number =>
+      failures >= 3 ? this.pollRetryMaxDelayMs : this.pollRetryBaseDelayMs
+
+    const recordFailure = async (errMsg: string, err?: unknown): Promise<void> => {
+      consecutiveFailures += 1
+      const now = Date.now()
+      const state = this.readAlertState()
+      let failingSince = state.pollFailingSince ?? null
+      if (failingSince == null) {
+        failingSince = now
+        this.saveAlertStateSafe({ pollFailingSince: failingSince })
+      }
+      this.savePollStateNow({
+        lastPollAt: now,
+        lastError: errMsg,
+        consecutiveFailures,
+        failingSince,
+        running: this.running
+      })
+      this.log(`getUpdates failure (${consecutiveFailures}): ${errMsg}`)
+      const alreadyAlerted = state.pollFailureAlertedAt != null
+      if (!alreadyAlerted && now - failingSince >= alertThreshold) {
+        this.saveAlertStateSafe({ pollFailureAlertedAt: now })
+        this.writeErrorLog('pollFailure', err ?? new Error(errMsg), {
+          consecutiveFailures,
+          failingSince,
+          durationMs: now - failingSince,
+          lastError: errMsg
+        })
+        const minutes = Math.max(1, Math.round((now - failingSince) / 60_000))
+        this.store.appendActivity({
+          timestamp: now,
+          direction: 'system',
+          botName: 'iLink',
+          snippet: `微信长轮询连续失败约 ${minutes} 分钟：${errMsg}`.slice(0, 160),
+          status: 'error'
+        })
+        this.onNotify?.(
+          'WeChat ClawBot 轮询异常',
+          `微信消息长轮询已连续失败约 ${minutes} 分钟：${errMsg.slice(0, 160)}。插件会自动重试，恢复后会再通知你。`
+        )
+        this.emit()
+      }
+      await sleep(retryDelay(consecutiveFailures), signal)
+    }
+
+    const recordSuccess = (now: number): void => {
+      const wasFailures = consecutiveFailures
+      const state = this.readAlertState()
+      const wasPollAlerted = state.pollFailureAlertedAt != null
+      const failingSince = state.pollFailingSince ?? null
+      consecutiveFailures = 0
+      const patch: Partial<AlertState> = {}
+      if (state.pollFailingSince != null) patch.pollFailingSince = null
+      if (state.pollFailureAlertedAt != null) patch.pollFailureAlertedAt = null
+      if (
+        state.tokenExpiredNotified ||
+        state.tokenExpiredSince != null ||
+        state.tokenExpiredNotifiedAt != null
+      ) {
+        patch.tokenExpiredSince = null
+        patch.tokenExpiredNotifiedAt = null
+        patch.tokenExpiredNotified = false
+      }
+      if (Object.keys(patch).length > 0) this.saveAlertStateSafe(patch)
+      this.savePollStateNow({
+        lastPollAt: now,
+        lastOkAt: now,
+        lastError: null,
+        consecutiveFailures: 0,
+        failingSince: null,
+        running: this.running
+      })
+      if (wasPollAlerted) {
+        const minutes = Math.max(1, Math.round((failingSince ? now - failingSince : 0) / 60_000))
+        this.store.appendActivity({
+          timestamp: now,
+          direction: 'system',
+          botName: 'iLink',
+          snippet: `微信消息轮询已恢复正常（此前连续失败约 ${minutes} 分钟）`,
+          status: 'ok'
+        })
+        this.onNotify?.(
+          'WeChat ClawBot 轮询已恢复',
+          `微信消息长轮询已恢复正常（此前连续失败约 ${minutes} 分钟）。`
+        )
+        this.emit()
+      } else if (wasFailures > 0) {
+        this.log(`getUpdates recovered after ${wasFailures} failure(s)`)
+      }
+    }
+
+    const handleTokenExpired = (): void => {
+      const now = Date.now()
+      const state = this.readAlertState()
+      this.running = false
+      this.tokenExpired = true
+      this.lastError = '微信登录会话已过期 (-14)，请重新扫码绑定'
+      if (!state.tokenExpiredNotified) {
+        this.saveAlertStateSafe({
+          tokenExpiredSince: state.tokenExpiredSince ?? now,
+          tokenExpiredNotifiedAt: now,
+          tokenExpiredNotified: true
+        })
+        this.writeErrorLog('tokenExpired', new Error('getUpdates returned -14 (login expired)'), {
+          errcode: STALE_TOKEN_ERRCODE
+        })
+        this.store.appendActivity({
+          timestamp: now,
+          direction: 'system',
+          botName: 'iLink',
+          snippet: '会话已过期 (-14)，监听已停止，请重新扫码',
+          status: 'error'
+        })
+        this.onNotify?.('WeChat ClawBot 登录已过期', '微信返回 -14，请在面板中重新扫码连接。')
+      } else {
+        if (state.tokenExpiredSince == null) this.saveAlertStateSafe({ tokenExpiredSince: now })
+        this.log('getUpdates -14 again; expiry reminder was already sent')
+      }
+      this.savePollStateNow({ lastError: this.lastError, running: false })
+      this.emit()
+    }
 
     while (!signal.aborted && this.running) {
       try {
         const pollStartedAt = Date.now()
+        this.savePollStateNow({ lastPollAt: pollStartedAt, running: this.running })
         const resp = await getUpdates({
           baseUrl,
           token,
@@ -1293,48 +1941,34 @@ export class WeixinBridgeService {
           (resp.errcode !== undefined && resp.errcode !== 0)
         if (isErr) {
           if (resp.errcode === STALE_TOKEN_ERRCODE || resp.ret === STALE_TOKEN_ERRCODE) {
-            this.running = false
-            this.tokenExpired = true
-            this.lastError = '微信登录会话已过期 (-14)，请重新扫码绑定'
-            this.store.appendActivity({
-              timestamp: Date.now(),
-              direction: 'system',
-              botName: 'iLink',
-              snippet: '会话已过期 (-14)，监听已停止，请重新扫码',
-              status: 'error'
-            })
-            this.onNotify?.('WeChat ClawBot 登录已过期', '微信返回 -14，请在面板中重新扫码连接。')
-            this.emit()
+            handleTokenExpired()
             return
           }
-          consecutiveFailures += 1
-          this.log(
-            `getUpdates error (${consecutiveFailures}): ret=${resp.ret} errcode=${resp.errcode} errmsg=${resp.errmsg || ''}`
-          )
-          await sleep(consecutiveFailures >= 3 ? 30_000 : 2_000, signal)
-          if (consecutiveFailures >= 3) consecutiveFailures = 0
+          const msg = `ret=${resp.ret} errcode=${resp.errcode} errmsg=${resp.errmsg || ''}`
+          await recordFailure(msg, new Error(msg))
           continue
         }
 
-        consecutiveFailures = 0
+        recordSuccess(Date.now())
         const nextUpdatesBuf =
           resp.get_updates_buf != null && resp.get_updates_buf !== '' ? resp.get_updates_buf : null
 
+        const newSeenIds: string[] = []
+        const batchSeen = new Set<string>()
         for (const msg of resp.msgs ?? []) {
-          if (msg.message_type === MessageType.BOT) continue
           const msgId =
             msg.message_id ||
             msg.item_list?.find((i) => i.msg_id)?.msg_id ||
             `${msg.seq}-${msg.create_time_ms}`
-          if (msgId && seenMsgIds.has(msgId)) continue
+          if (msgId && (seenSet.has(msgId) || batchSeen.has(msgId))) continue
           if (msgId) {
-            seenMsgIds.add(msgId)
-            if (seenMsgIds.size > 500) {
-              const first = seenMsgIds.values().next().value
-              if (first) seenMsgIds.delete(first)
-            }
+            batchSeen.add(msgId)
+            newSeenIds.push(msgId)
           }
-
+          if (msg.message_type === MessageType.BOT) {
+            this.cacheBotEcho(msg)
+            continue
+          }
           const fromUserId = (msg.from_user_id || '').trim()
           if (!fromUserId) continue
 
@@ -1348,282 +1982,260 @@ export class WeixinBridgeService {
             this.store.saveAccount(account)
             this.emit()
           }
-
           if (msg.context_token) {
             this.store.setContextToken(fromUserId, msg.context_token)
           }
+          await this.handleIncomingMessage(account, msg, msgId || '')
+        }
 
-          const { text, quoteSummary, mediaItems } = extractMessageContent(msg)
-          const downloaded = []
-          for (const mItem of mediaItems) {
-            try {
-              const dl = await downloadInboundMedia(
-                mItem,
-                this.store.inboundDir,
-                cdnBaseUrl,
-                this.fetchFn
+        if (newSeenIds.length > 0) {
+          const res = this.store.markSeenIds(newSeenIds)
+          if (!res.ok) {
+            if (res.corrupt) {
+              this.writeErrorLog(
+                'seenIdsCorrupt',
+                new Error('seen-ids.json corrupt; refusing to overwrite'),
+                { batchIds: newSeenIds.length }
               )
-              if (dl) downloaded.push(dl)
-            } catch (err) {
-              this.log(`Media download failed: ${String(err)}`)
+            } else {
+              this.writeErrorLog(
+                'seenIdsWrite',
+                new Error('failed to persist seen message ids'),
+                { batchIds: newSeenIds.length }
+              )
             }
           }
-
-          if (!text && downloaded.length === 0) continue
-
-          this.refreshBots()
-          const cfg = this.store.getConfig()
-          const entryBot = resolveEntryBotName(this.bots, cfg.entryBot)
-          const defaultBot = resolveDefaultBotName(this.bots, cfg.defaultBot, cfg.entryBot)
-          const routeInfo = parseAgentRouting(text, this.bots, defaultBot)
-
-          if (routeInfo.kind === 'list_agents') {
-            const reply = formatAgentsListReply({
-              routingMode: cfg.routingMode,
-              entryBot,
-              defaultBot,
-              bots: this.bots
-            })
-            await sendText({
-              baseUrl,
-              token,
-              to: fromUserId,
-              text: reply,
-              contextToken: msg.context_token,
-              fetchFn: this.fetchFn
-            })
-            this.store.appendActivity({
-              timestamp: Date.now(),
-              direction: 'outbound',
-              botName: 'Command',
-              snippet: '/agents -> 已返回可用 Bot 列表',
-              status: 'ok'
-            })
-            this.emit()
-            continue
-          }
-
-          if (routeInfo.kind === 'switch_agent') {
-            const resolved = resolveBotName(routeInfo.rawTarget, this.bots)
-            if (!resolved) {
-              const available = this.bots.map((b) => b.name).join('、') || entryBot
-              await sendText({
-                baseUrl,
-                token,
-                to: fromUserId,
-                text: `⚠️ 未找到名为 "${routeInfo.rawTarget}" 的 Bot。\n当前可用：${available}`,
-                contextToken: msg.context_token,
-                fetchFn: this.fetchFn
-              })
-              continue
-            }
-            this.store.saveConfig({ defaultBot: resolved })
-            await sendText({
-              baseUrl,
-              token,
-              to: fromUserId,
-              text:
-                cfg.routingMode === 'unified'
-                  ? `✅ 已将默认回答切换为：${resolved}\n所有消息仍统一汇总在 Orca 的 ${entryBot} 主窗口展示。`
-                  : `✅ 已将默认回答切换为：${resolved}（直达子会话模式）。`,
-              contextToken: msg.context_token,
-              fetchFn: this.fetchFn
-            })
-            this.store.appendActivity({
-              timestamp: Date.now(),
-              direction: 'system',
-              botName: resolved,
-              snippet: `通过微信 /use 切换默认回答 Bot -> ${resolved}`,
-              status: 'ok'
-            })
-            this.emit()
-            continue
-          }
-
-          const targetBot = routeInfo.botName || entryBot
-          if (this.bots.length === 0) {
-            const reason = '本机 Orca 里还没有可用的 Bot，插件没有可投递的目标。先在 Orca 里创建/打开一个 Bot，再把插件设置里的入口 Bot 填成它的名字。'
-            await sendText({
-              baseUrl,
-              token,
-              to: fromUserId,
-              text: `⚠️ ${reason}`,
-              contextToken: msg.context_token,
-              fetchFn: this.fetchFn
-            })
-            this.store.appendActivity({
-              timestamp: Date.now(),
-              direction: 'inbound',
-              botName: entryBot,
-              snippet: reason.slice(0, 160),
-              status: 'error'
-            })
-            this.emit()
-            continue
-          }
-          const effectiveText = routeInfo.cleanText
-          if (!effectiveText && downloaded.length === 0) {
-            await sendText({
-              baseUrl,
-              token,
-              to: fromUserId,
-              text: `请在 @${targetBot} 后面附上要发送的内容，或发 \`/use ${targetBot}\` 切换默认 Bot。`,
-              contextToken: msg.context_token,
-              fetchFn: this.fetchFn
-            })
-            continue
-          }
-
-          const tickets = this.store.getTypingTickets()
-          if (!tickets[fromUserId]) {
-            const cfgResp = await getConfig({
-              baseUrl,
-              token,
-              ilinkUserId: fromUserId,
-              contextToken: msg.context_token,
-              fetchFn: this.fetchFn
-            }).catch(() => null)
-            if (cfgResp?.typing_ticket) {
-              this.store.setTypingTicket(fromUserId, cfgResp.typing_ticket)
-              tickets[fromUserId] = cfgResp.typing_ticket
-            }
-          }
-          if (tickets[fromUserId]) {
-            this.startTypingKeeper(baseUrl, token, fromUserId, tickets[fromUserId])
-          }
-
-          const isDirectMode = cfg.routingMode === 'direct'
-          const isDirectEntry = isDirectMode || targetBot.toLowerCase() === entryBot.toLowerCase()
-          const timeStr = new Date(msg.create_time_ms || Date.now()).toLocaleString('zh-CN', {
-            timeZone: 'Asia/Shanghai'
-          })
-
-          let lines: string[]
-          if (isDirectEntry) {
-            lines = [
-              `📱 **微信消息**（${timeStr}）`,
-              ...(quoteSummary ? [`> 引用：${quoteSummary}`] : []),
-              ...(downloaded.length > 0
-                ? [
-                    '附件：\n' +
-                      downloaded
-                        .map((d) => `- [${d.kind}] ${d.path}${d.fileName ? ` (${d.fileName})` : ''}`)
-                        .join('\n')
-                  ]
-                : []),
-              '',
-              effectiveText || '（请查看上方附件路径）',
-              '',
-              '---',
-              `_说明：请务必使用 \`orca orchestration reply --id <本消息id> --body <回答>\`（多行内容可先写临时文件再用 \`--body-file\`）回传给发起方，桥接进程会自动推送到主人微信；如需发送图片/文件附件，请执行 \`node "${this.cliPath}" send --to "${fromUserId}" --text-file <文件> --file <附件路径>\`。_`
-            ]
-          } else {
-            const fwdFile = this.store.filePath(`fwd-${Date.now()}.txt`)
-            const fwdBody = [
-              quoteSummary ? `[引用内容] ${quoteSummary}\n` : '',
-              downloaded.length > 0
-                ? `[微信附件路径]\n${downloaded.map((d) => `- ${d.path}`).join('\n')}\n`
-                : '',
-              effectiveText || '请查看上方附件并回答。'
-            ]
-              .filter(Boolean)
-              .join('\n')
-            this.store.ensureDirs()
-            fs.writeFileSync(fwdFile, fwdBody, { encoding: 'utf-8', mode: 0o600 })
-
-            const subjectShort = effectiveText ? `微信: ${effectiveText.slice(0, 32)}` : '微信附件提问'
-            lines = [
-              `📱 **微信指定 @${targetBot}**（${timeStr}）`,
-              ...(quoteSummary ? [`> 引用：${quoteSummary}`] : []),
-              '',
-              effectiveText || '（附件消息）',
-              '',
-              '---',
-              '**转发与回传步骤**：',
-              `1. 立即执行以下命令将问题转交 **${targetBot}**：`,
-              `   \`orca orchestration send --to "bot:${targetBot}" --type question --subject ${JSON.stringify(subjectShort)} --body-file "${fwdFile}"\``,
-              `   然后本轮使用 \`orca orchestration reply --id <本消息id> --body "已转交 **${targetBot}** 处理，等待回复…"\` 回复即可结束本轮。`,
-              `2. 当 **${targetBot}** 回复唤醒你后：提取其回复正文，在最前面加上 \`【${targetBot}】\\n\` 写入临时文件，运行 \`node "${this.cliPath}" send --to "${fromUserId}" --text-file <临时文件>\` 发回主人微信。`
-            ]
-          }
-
-          const msgFile = this.store.filePath(`inbound-prompt-${Date.now()}.txt`)
-          this.store.ensureDirs()
-          fs.writeFileSync(msgFile, lines.join('\n'), { encoding: 'utf-8', mode: 0o600 })
-          try {
-            const { requestId } = this.dispatchToOrca({
-              targetBot,
-              entryBot,
-              bodyFilePath: msgFile,
-              routingMode: cfg.routingMode,
-              subject: effectiveText
-                ? `微信${isDirectEntry ? '' : `(@${targetBot})`}: ${effectiveText.slice(0, 32)}`
-                : '微信附件消息'
-            })
-            if (requestId) {
-              this.trackPendingReq(requestId, {
-                botName: targetBot,
-                explicit: routeInfo.explicit,
-                fromUserId,
-                createdAt: Date.now()
-              })
-            }
-            this.store.appendActivity({
-              timestamp: Date.now(),
-              direction: 'inbound',
-              botName: targetBot,
-              snippet: (effectiveText || `[${downloaded.length} 个附件]`).slice(0, 80),
-              status: 'ok'
-            })
-            this.emit()
-          } catch (err) {
-            const reason = describeOrcaFailure(err, { bot: targetBot })
-            const logPath = this.writeErrorLog('dispatch', err, {
-              targetBot,
-              entryBot,
-              routingMode: cfg.routingMode,
-              fromUserId
-            })
-            this.log(`Dispatch to Orca failed: ${reason} (detail: ${logPath})`)
-            await this.stopTypingNow(baseUrl, token, fromUserId)
-            this.store.appendActivity({
-              timestamp: Date.now(),
-              direction: 'inbound',
-              botName: targetBot,
-              snippet: `投递失败(${targetBot}): ${reason}`.slice(0, 160),
-              status: 'error'
-            })
-            this.emit()
-            await sendText({
-              baseUrl,
-              token,
-              to: fromUserId,
-              text: `⚠️ 投递到 Orca (${targetBot}) 失败：${reason}\n\n完整错误已写入 ${logPath}`,
-              contextToken: msg.context_token,
-              fetchFn: this.fetchFn
-            }).catch(() => {})
-          } finally {
-            try {
-              fs.unlinkSync(msgFile)
-            } catch {}
-          }
+          for (const id of newSeenIds) seenSet.add(id)
         }
         if (nextUpdatesBuf !== null) {
           getUpdatesBuf = nextUpdatesBuf
           this.store.saveSyncBuf(getUpdatesBuf)
         }
         if (signal.aborted) break
-        if ((resp.msgs?.length ?? 0) === 0 && Date.now() - pollStartedAt < 100) {
+        if (newSeenIds.length === 0 && Date.now() - pollStartedAt < 100) {
           await sleep(100, signal)
         }
       } catch (err) {
         if (signal.aborted) break
-        consecutiveFailures += 1
-        this.log(`getUpdates loop exception (${consecutiveFailures}): ${String(err)}`)
-        await sleep(consecutiveFailures >= 3 ? 30_000 : 2_000, signal)
-        if (consecutiveFailures >= 3) consecutiveFailures = 0
+        const msg = err instanceof Error ? err.message : String(err)
+        await recordFailure(`loop exception: ${msg}`, err)
       }
     }
+  }
+
+  private async handleIncomingMessage(
+    account: AccountRecord,
+    msg: WeixinMessage,
+    msgId: string
+  ): Promise<void> {
+    const fromUserId = (msg.from_user_id || '').trim()
+    if (!fromUserId) return
+    const cdnBaseUrl = account.cdnBaseUrl || DEFAULT_CDN_BASE_URL
+    const extracted = extractMessageContent(msg)
+    const quoteSummary = this.resolveQuoteSummary(extracted)
+    const downloaded: DownloadedMedia[] = []
+    const failedMedia: FailedMedia[] = []
+    for (const mItem of extracted.mediaItems) {
+      const label = describeMediaItem(mItem)
+      try {
+        const dl = await downloadInboundMedia(
+          mItem,
+          this.store.inboundDir,
+          cdnBaseUrl,
+          this.fetchFn,
+          this.mediaDownloadOptions
+        )
+        if (dl) downloaded.push(dl)
+        else failedMedia.push({ label, error: 'missing download URL or aes_key' })
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err)
+        failedMedia.push({ label, error })
+        this.log(`Media download failed (${label}): ${error}`)
+        this.writeErrorLog('mediaDownload', err, { msgId, item: label })
+      }
+    }
+    const text = extracted.text
+    this.cacheInboundQuote(msg, msgId, text, downloaded)
+    if (!text && downloaded.length === 0 && failedMedia.length === 0) return
+
+    this.refreshBots()
+    const cfg = this.store.getConfig()
+    const entryBot = resolveEntryBotName(this.bots, cfg.entryBot)
+    const defaultBot = resolveDefaultBotName(this.bots, cfg.defaultBot, cfg.entryBot)
+    const routeInfo = parseAgentRouting(text, this.bots, defaultBot)
+    const isImmediateDirective =
+      routeInfo.kind === 'list_agents' ||
+      routeInfo.kind === 'switch_agent' ||
+      (routeInfo.kind === 'route' && routeInfo.explicit)
+
+    if (isImmediateDirective && this.inboundBatches.has(fromUserId)) {
+      await this.flushInboundBatch(fromUserId, account)
+    }
+
+    if (routeInfo.kind === 'list_agents') {
+      const reply = formatAgentsListReply({
+        routingMode: cfg.routingMode,
+        entryBot,
+        defaultBot,
+        bots: this.bots
+      })
+      await this.sendWeixinText(account, {
+        to: fromUserId,
+        text: reply,
+        contextToken: msg.context_token,
+        key: `cmd:${msgId}:agents`,
+        direction: 'reply'
+      }).catch((err) => this.log(`send /agents reply failed: ${String(err)}`))
+      this.store.appendActivity({
+        timestamp: Date.now(),
+        direction: 'outbound',
+        botName: 'Command',
+        snippet: '/agents -> 已返回可用 Bot 列表',
+        status: 'ok'
+      })
+      this.emit()
+      return
+    }
+
+    if (routeInfo.kind === 'switch_agent') {
+      const resolved = resolveBotName(routeInfo.rawTarget, this.bots)
+      if (!resolved) {
+        const available = this.bots.map((b) => b.name).join('、') || entryBot
+        await this.sendWeixinText(account, {
+          to: fromUserId,
+          text: `⚠️ 未找到名为 "${routeInfo.rawTarget}" 的 Bot。\n当前可用：${available}`,
+          contextToken: msg.context_token,
+          key: `cmd:${msgId}:use-miss`,
+          direction: 'reply'
+        }).catch((err) => this.log(`send /use error reply failed: ${String(err)}`))
+        return
+      }
+      this.store.saveConfig({ defaultBot: resolved })
+      await this.sendWeixinText(account, {
+        to: fromUserId,
+        text:
+          cfg.routingMode === 'unified'
+            ? `✅ 已将默认回答切换为：${resolved}\n所有消息仍统一汇总在 Orca 的 ${entryBot} 主窗口展示。`
+            : `✅ 已将默认回答切换为：${resolved}（直达子会话模式）。`,
+        contextToken: msg.context_token,
+        key: `cmd:${msgId}:use`,
+        direction: 'reply'
+      }).catch((err) => this.log(`send /use reply failed: ${String(err)}`))
+      this.store.appendActivity({
+        timestamp: Date.now(),
+        direction: 'system',
+        botName: resolved,
+        snippet: `通过微信 /use 切换默认回答 Bot -> ${resolved}`,
+        status: 'ok'
+      })
+      this.emit()
+      return
+    }
+
+    const targetBot = routeInfo.botName || entryBot
+    if (this.bots.length === 0) {
+      const reason =
+        '本机 Orca 里还没有可用的 Bot，插件没有可投递的目标。先在 Orca 里创建/打开一个 Bot，再把插件设置里的入口 Bot 填成它的名字。'
+      await this.sendWeixinText(account, {
+        to: fromUserId,
+        text: `⚠️ ${reason}`,
+        contextToken: msg.context_token,
+        key: `cmd:${msgId}:no-bots`,
+        direction: 'reply'
+      }).catch((err) => this.log(`send no-bots reply failed: ${String(err)}`))
+      this.store.appendActivity({
+        timestamp: Date.now(),
+        direction: 'inbound',
+        botName: entryBot,
+        snippet: reason.slice(0, 160),
+        status: 'error'
+      })
+      this.emit()
+      return
+    }
+
+    const effectiveText = routeInfo.cleanText
+    const explicit = routeInfo.explicit
+    if (explicit && !effectiveText && downloaded.length === 0 && failedMedia.length === 0) {
+      await this.sendWeixinText(account, {
+        to: fromUserId,
+        text: `请在 @${targetBot} 后面附上要发送的内容，或发 \`/use ${targetBot}\` 切换默认 Bot。`,
+        contextToken: msg.context_token,
+        key: `cmd:${msgId}:empty`,
+        direction: 'reply'
+      }).catch((err) => this.log(`send empty-content reply failed: ${String(err)}`))
+      return
+    }
+
+    await this.ensureTyping(account, fromUserId, msg.context_token)
+    const item: InboundBatchItem = {
+      msgId,
+      createdAt: msg.create_time_ms || Date.now(),
+      text: effectiveText,
+      quoteSummary,
+      downloaded,
+      failedMedia
+    }
+    const contextToken =
+      msg.context_token || this.store.getContextTokens()[fromUserId] || ''
+
+    if (explicit) {
+      const single: InboundBatch = {
+        fromUserId,
+        targetBot,
+        entryBot,
+        explicit: true,
+        routingMode: cfg.routingMode,
+        contextToken,
+        items: [item],
+        timer: null
+      }
+      await this.dispatchInboundBatch(single, account)
+      return
+    }
+
+    const windowMs = this.resolveCoalesceWindowMs()
+    if (windowMs <= 0) {
+      const single: InboundBatch = {
+        fromUserId,
+        targetBot,
+        entryBot,
+        explicit,
+        routingMode: cfg.routingMode,
+        contextToken,
+        items: [item],
+        timer: null
+      }
+      await this.dispatchInboundBatch(single, account)
+      return
+    }
+
+    let batch = this.inboundBatches.get(fromUserId)
+    if (
+      batch &&
+      (batch.targetBot !== targetBot ||
+        batch.entryBot !== entryBot ||
+        batch.routingMode !== cfg.routingMode ||
+        batch.explicit !== explicit)
+    ) {
+      await this.flushInboundBatch(fromUserId, account)
+      batch = undefined
+    }
+    if (!batch) {
+      batch = {
+        fromUserId,
+        targetBot,
+        entryBot,
+        explicit,
+        routingMode: cfg.routingMode,
+        contextToken,
+        items: [],
+        timer: null
+      }
+      this.inboundBatches.set(fromUserId, batch)
+    }
+    if (msg.context_token) batch.contextToken = msg.context_token
+    this.scheduleInboundBatch(account, batch, item)
   }
 
   // -------------------------------------------------------------------------
@@ -1708,13 +2320,12 @@ export class WeixinBridgeService {
           Boolean(label) && (Boolean(reqMeta?.explicit) || label.toLowerCase() !== entryBot.toLowerCase())
         const finalReply = showPrefix ? `【${label}】\n${bodyText}` : bodyText
 
-        await sendText({
-          baseUrl,
-          token,
+        await this.sendWeixinText(latestAccount ?? account, {
           to: toUserId,
           text: finalReply,
           contextToken,
-          fetchFn: this.fetchFn
+          ...(reqId ? { key: `reply:${reqId}` } : {}),
+          direction: 'reply'
         })
         await this.stopTypingNow(baseUrl, token, toUserId)
         if (reqId) {
