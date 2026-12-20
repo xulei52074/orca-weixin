@@ -7,6 +7,7 @@ import {
   type FetchLike
 } from './ilink'
 import { withFileLock } from './filelock'
+import { IlinkRateLimitError, withIlinkCooldown } from './ilink-limit.mjs'
 import {
   SEND_LEDGER_TTL_MS,
   StateFileCorruptError,
@@ -63,7 +64,7 @@ export function validateOutgoingText(text: string, refuseFlagLike = true): strin
 export function isLedgerEntryFresh(entry: SendLedgerEntry | undefined, now = Date.now()): boolean {
   if (!entry || typeof entry !== 'object') return false
   const at = Number(entry.at ?? 0)
-  return at > 0 && now - at < SEND_LEDGER_TTL_MS
+  return at > 0 && now - Math.max(at, entry.cooldownUntil ?? 0) < SEND_LEDGER_TTL_MS
 }
 
 export function ledgerEntryIsSent(entry: SendLedgerEntry | undefined): boolean {
@@ -120,11 +121,12 @@ async function sendOneTextChunk(
   opts: SendTextWithLedgerOptions,
   chunk: string,
   key: string | undefined,
+  parts: number,
   direction: string
 ): Promise<SendTextResult> {
   const { store } = opts
   const doSend = (clientId: string): Promise<{ clientId: string; serverMessageId?: string; attempts: number }> =>
-    sendMessageItem({
+    withIlinkCooldown(store.dir, store.getAccount()?.accountId, opts.token, () => sendMessageItem({
       baseUrl: opts.baseUrl,
       token: opts.token,
       to: opts.to,
@@ -133,13 +135,13 @@ async function sendOneTextChunk(
       fetchFn: opts.fetchFn,
       clientId,
       fallbackWithoutToken: opts.fallbackWithoutToken ?? true
-    })
+    }), opts.key, parts)
 
   if (!key) {
     const clientId = generateClientId()
     const startedAt = Date.now()
     try {
-      const r = await doSend(clientId)
+      const r = await withFileLock(store.filePath('send-ledger.lock'), () => doSend(clientId))
       store.appendSendAudit({
         ts: Date.now(),
         direction,
@@ -158,7 +160,7 @@ async function sendOneTextChunk(
         client_id: clientId,
         result: 'failed',
         error: errorText(err),
-        attempt: err instanceof WeixinSendError ? err.attempts : undefined,
+        attempt: err instanceof WeixinSendError || err instanceof IlinkRateLimitError ? err.attempts : undefined,
         elapsed_ms: Date.now() - startedAt
       })
       throw err
@@ -203,7 +205,7 @@ async function sendOneTextChunk(
         client_id: intent.clientId,
         result: 'failed',
         error: errorText(err),
-        attempt: err instanceof WeixinSendError ? err.attempts : undefined,
+        attempt: err instanceof WeixinSendError || err instanceof IlinkRateLimitError ? err.attempts : undefined,
         elapsed_ms: Date.now() - startedAt
       })
       throw err
@@ -270,7 +272,7 @@ export async function sendTextWithLedger(
     const chunk = chunks[i]
     if (!chunk) continue
     const key = opts.key ? (chunks.length === 1 ? opts.key : `${opts.key}-${i + 1}`) : undefined
-    const result = await sendOneTextChunk(opts, chunk, key, direction)
+    const result = await sendOneTextChunk(opts, chunk, key, chunks.length, direction)
     if (!result.skipped && result.serverMessageId) {
       opts.store.upsertQuoteEntries({
         [result.serverMessageId]: {

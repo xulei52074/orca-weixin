@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { withFileLock, withFileLockSync } from './filelock'
+import { IlinkRateLimitError } from './ilink-limit.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import type { DownloadedMedia } from './ilink'
@@ -202,7 +203,12 @@ export class Dispatcher {
       (this.queue.pauseReason ? '，暂停原因 ' + this.queue.pauseReason : '')
   }
 
-  private retryLater(task: DispatchTask): void {
+  private retryLater(task: DispatchTask, err: unknown): void {
+    if (err instanceof IlinkRateLimitError) {
+      task.retryAt = err.retryAt
+      this.save()
+      return
+    }
     task.attempts = (task.attempts ?? 0) + 1
     task.retryAt = Date.now() + Math.min(300_000, 1500 * 2 ** Math.min(task.attempts, 8))
     this.save()
@@ -484,7 +490,7 @@ export class Dispatcher {
       })
     } catch (err) {
       this.opts.log('dispatchReply', err)
-      if (!t.deliveredAt) this.retryLater(t)
+      if (!t.deliveredAt) this.retryLater(t, err)
     }
   }
 

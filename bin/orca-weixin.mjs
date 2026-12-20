@@ -15,6 +15,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { IlinkRateLimitError, isRateLimited, readIlinkSendBody, withIlinkCooldown } from "../src/ilink-limit.mjs";
 
 const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 const DEFAULT_CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
@@ -212,8 +213,8 @@ function classifySendResponse(resp) {
 }
 
 function sendNeedsTokenlessRetry(resp) {
-  if (classifySendResponse(resp) !== "ok") return true;
-  if (resp?.ret === -2) return true;
+  if (isRateLimited(resp) || classifySendResponse(resp) === "token_expired") return false;
+  if ([resp?.ret, resp?.code, resp?.errcode].includes(-2)) return true;
   return /prepare failed/i.test(String(resp?.errmsg ?? ""));
 }
 
@@ -258,7 +259,7 @@ function warnStateWrite(what, err) {
 function ledgerEntryFresh(entry, now = Date.now()) {
   if (!entry || typeof entry !== "object") return false;
   const at = Number(entry.at || 0);
-  return at > 0 && now - at < SEND_LEDGER_TTL_MS;
+  return at > 0 && now - Math.max(at, entry.cooldownUntil ?? 0) < SEND_LEDGER_TTL_MS;
 }
 
 function ledgerEntrySent(entry) {
@@ -401,7 +402,9 @@ async function apiPost(baseUrl, endpoint, body, token) {
     headers: buildPostHeaders(token),
     body: JSON.stringify(body),
   });
-  const raw = await res.text();
+  const raw = endpoint === "ilink/bot/sendmessage" || endpoint === "ilink/bot/getuploadurl"
+    ? await readIlinkSendBody(res)
+    : await res.text();
   if (!res.ok) throw new Error(`POST ${endpoint} HTTP ${res.status}: ${raw}`);
   return raw;
 }
@@ -456,6 +459,7 @@ async function sendItem(
   try {
     resp = await postOnce(contextToken);
   } catch (err) {
+    if (err instanceof IlinkRateLimitError) throw err;
     throw Object.assign(new Error(`SEND_ERROR: ${err?.message || String(err)}`), {
       outcome: "network",
       attempts,
@@ -474,6 +478,10 @@ async function sendItem(
     try {
       resp = await postOnce(undefined);
     } catch (err) {
+      if (err instanceof IlinkRateLimitError) {
+        err.attempts = attempts;
+        throw err;
+      }
       throw Object.assign(new Error(`SEND_ERROR: ${err?.message || String(err)}`), {
         outcome: "network",
         attempts,
@@ -713,7 +721,7 @@ async function sendArgs(args) {
     const item = items[i];
     const itemKey = ledgerKey ? (items.length === 1 ? ledgerKey : `${ledgerKey}-${i + 1}`) : "";
     const direction = item.kind === "file" ? "media" : "send";
-    const doSend = (clientId) => {
+    const doSend = (clientId) => withIlinkCooldown(STATE_DIR, account.accountId, account.botToken, async () => {
       if (item.kind === "text") {
         return sendItem(
           baseUrl,
@@ -735,7 +743,7 @@ async function sendArgs(args) {
         clientId,
         true,
       );
-    };
+    }, ledgerKey, items.length);
     const cacheQuote = async (res) => {
       if (!res?.serverMessageId) return;
       const id = String(res.serverMessageId);
@@ -818,7 +826,7 @@ async function sendArgs(args) {
       const startedAt = Date.now();
       let res;
       try {
-        res = await doSend(clientId);
+        res = await withFileLock(SEND_LEDGER_LOCK_FILE, () => doSend(clientId));
       } catch (err) {
         appendSendAudit({
           direction,

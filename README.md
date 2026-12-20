@@ -41,7 +41,7 @@
 
 - [A · Home Chat 轻量路由规则与启用步骤](docs/wechat-home/README.md) 沿用原插件。老许在主会话回答短问，及时转交长任务。提供可复制的 [SKILL.md](docs/wechat-home/SKILL.md)。
 - [B · fork 调度器配置、恢复与验收](docs/wechat-dispatcher.md) 通过 `config.json` 的 `dispatcher.enabled` 选择启用。普通消息走固定主会话，独立查询可发 `/p 今天星期几？` 走只读槽。微信回信带任务号和问题摘要。两套入口请勿叠加。
-- [2026-12-20 隔离联调](docs/verification/wechat-20261220.md) 两轮合计 7 项契约通过。据协调人确认，A 已启用，真机验收待补。B 默认高负载暂停已验证，正常放行和出口限流仍需复核，暂缓灰度。
+- [2026-12-20 隔离联调](docs/verification/wechat-20261220.md) 两轮合计 7 项契约通过。据协调人确认，A 已启用，真机验收待补。B 默认高负载暂停和本地 [iLink 限流退避](docs/wechat-dispatcher.md#ilink-消息出口冷却本地-fork) 已验证，正常放行和真实微信出口仍需复核，暂缓灰度。
 
 ### 🔌 发送方终端与回复读取（默认单通道）
 
@@ -82,6 +82,7 @@ orca orchestration send --from term_xxxx --to bot:你的Bot名 --type question \
 - `pending-reqs.json`：尚未回传给微信的请求队列（`0600` 权限，24h 有效期；停止监听时不清空，重启/升级后自动恢复并继续转发）
 - `seen-ids.json`：持久去重的 `message_id` 列表（`0600`，原子写，最多保留 500 条）
 - `send-ledger.json`：发送幂等账本（key → `client_id` / `intent` / `sent`，`0600`，原子写，损坏时 fail-closed）
+- `ilink-cooldown.json`：按账号共享的消息出口限流截止时间。CLI 和插件请使用同一状态目录及同版本的 `src/ilink-limit.mjs`。
 - `send-audit.jsonl`：发送审计日志（只含方向、时间、id 与结果，不含正文与 token；保留最近 1000 行）
 - `quote-cache.json`：引用消息本地缓存（30 天 / 1 万条上限，损坏时改名为 `.corrupt-*` 保留现场）
 - `poll-state.json` / `alert-state.json`：轮询健康与告警状态（供 `health` / `watchdog` 与恢复通知使用）

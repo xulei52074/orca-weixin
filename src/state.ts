@@ -57,6 +57,7 @@ export interface SendLedgerEntry {
   client_id: string
   status: 'intent' | 'sent'
   at: number
+  cooldownUntil?: number
   result?: string
 }
 

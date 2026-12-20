@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
+import { IlinkRateLimitError, isRateLimited, readIlinkSendBody } from './ilink-limit.mjs'
 
 export const DEFAULT_BASE_URL = 'https://ilinkai.weixin.qq.com'
 export const DEFAULT_CDN_BASE_URL = 'https://novac2c.cdn.weixin.qq.com/c2c'
@@ -305,7 +306,9 @@ export async function apiPostFetch(opts: {
       body,
       signal: controller.signal
     })
-    const rawText = await res.text()
+    const rawText = endpoint === 'ilink/bot/sendmessage' || endpoint === 'ilink/bot/getuploadurl'
+      ? await readIlinkSendBody(res)
+      : await res.text()
     if (!res.ok) {
       throw new Error(`POST ${endpoint} HTTP ${res.status}: ${rawText}`)
     }
@@ -515,7 +518,7 @@ export interface SendResponse {
   [key: string]: unknown
 }
 
-export type SendOutcome = 'ok' | 'token_expired' | 'app_error'
+export type SendOutcome = 'ok' | 'token_expired' | 'app_error' | 'rate_limited'
 
 export class WeixinSendError extends Error {
   readonly outcome: 'token_expired' | 'app_error' | 'network'
@@ -537,6 +540,7 @@ export class WeixinSendError extends Error {
 }
 
 export function classifySendResponse(resp: SendResponse): SendOutcome {
+  if (isRateLimited(resp)) return 'rate_limited'
   if (
     resp.code === STALE_TOKEN_ERRCODE ||
     resp.ret === STALE_TOKEN_ERRCODE ||
@@ -551,14 +555,11 @@ export function classifySendResponse(resp: SendResponse): SendOutcome {
   return hasError ? 'app_error' : 'ok'
 }
 
-/**
- * Mirrors muse's `_proactive_needs_tokenless_retry`: any non-ok response, a
- * ret == -2 signature, or a `prepare failed` errmsg means the cached
- * context_token may be stale, so a proactive push retries once without it.
- */
+/** Only retry a stale context. A quota refusal applies with or without it. */
 export function sendNeedsTokenlessRetry(resp: SendResponse): boolean {
-  if (classifySendResponse(resp) !== 'ok') return true
-  if (resp.ret === -2) return true
+  const outcome = classifySendResponse(resp)
+  if (outcome === 'rate_limited' || outcome === 'token_expired') return false
+  if ([resp.ret, resp.code, resp.errcode].includes(-2)) return true
   return /prepare failed/i.test(String(resp.errmsg ?? ''))
 }
 
@@ -631,6 +632,7 @@ export async function sendMessageItem(opts: {
   try {
     resp = await postOnce(contextToken)
   } catch (err) {
+    if (err instanceof IlinkRateLimitError) throw err
     throw new WeixinSendError(`sendMessage network error: ${String(err)}`, 'network', undefined, attempts)
   }
   let outcome = classifySendResponse(resp)
@@ -642,6 +644,10 @@ export async function sendMessageItem(opts: {
     try {
       resp = await postOnce(undefined)
     } catch (err) {
+      if (err instanceof IlinkRateLimitError) {
+        err.attempts = attempts
+        throw err
+      }
       throw new WeixinSendError(`sendMessage network error: ${String(err)}`, 'network', undefined, attempts)
     }
     outcome = classifySendResponse(resp)

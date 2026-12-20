@@ -8,6 +8,7 @@ import { assert, test } from 'orca/testing'
 import { Dispatcher } from './dispatcher'
 import { StateStore } from './state'
 import { sendTextWithLedger } from './send'
+import { retryDeadline } from './ilink-limit.mjs'
 
 const CLI_PATH = fileURLToPath(new URL('../bin/orca-weixin.mjs', import.meta.url))
 
@@ -553,4 +554,197 @@ test('dispatcher and CLI share prefixed 3600 boundary keys and suppress timeout 
     await new Promise<void>(resolve => server.close(() => resolve()))
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+type LimitReply = { status?: number; retryAfter?: string; ret?: number; errcode?: number }
+
+test('iLink deadlines handle malformed, stale and excessive values with bounded backoff', () => {
+  const now = Date.UTC(2026, 11, 20)
+  assert.equal(retryDeadline(null, 1, now), now + 60_000)
+  assert.equal(retryDeadline('-1', 2, now), now + 120_000)
+  assert.equal(retryDeadline(new Date(now - 1000).toUTCString(), 3, now), now + 240_000)
+  assert.equal(retryDeadline('invalid date', 7, now), now + 3600_000)
+  assert.equal(retryDeadline('99999999999', 1, now), now + 86400_000)
+})
+
+async function withSendServer(
+  replies: LimitReply[],
+  check: (args: {
+    store: StateStore; baseUrl: string; calls: { id: string; withToken: boolean }[]
+  }) => Promise<void>
+) {
+  const dir = tempDir('weixin-cooldown-')
+  const store = new StateStore(dir)
+  const calls: { id: string; withToken: boolean }[] = []
+  const server = http.createServer((req, res) => {
+    let data = ''
+    req.on('data', part => { data += part })
+    req.on('end', () => {
+      const { msg } = JSON.parse(data)
+      calls.push({ id: msg.client_id, withToken: !!msg.context_token })
+      const reply = replies.shift() ?? {}
+      if (reply.retryAfter) res.setHeader('Retry-After', reply.retryAfter)
+      res.statusCode = reply.status ?? 200
+      res.end(JSON.stringify({ ret: reply.ret ?? 0, errcode: reply.errcode }))
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('missing loopback address')
+    const baseUrl = 'http://127.0.0.1:' + address.port
+    store.saveAccount({ accountId: 'private-account', ownerUserId: 'owner', botToken: 'local-secret',
+      baseUrl, cdnBaseUrl: baseUrl, savedAt: new Date().toISOString() })
+    store.setContextToken('owner', 'private-context')
+    await check({ store, baseUrl, calls })
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test('HTTP 429 schedules the dispatcher at Retry-After and fences CLI, other keys and restart', async () => {
+  await withSendServer([{ status: 429, retryAfter: '90' }], async ({ store, baseUrl, calls }) => {
+    const account = store.getAccount()!
+    store.writeJsonSecure('dispatch-queue.json', {
+      version: 1, revision: 0, owner: 'owner', account: account.accountId, sequence: 1,
+      pauseUntil: 0, pauseReason: '', quotaErrors: 0,
+      tasks: [{ id: 1, items: [{ msgId: 'm1' }], bot: 'Entry', requestId: 'r1',
+        readOnly: true, status: 'answered', reply: 'answer', prefix: '【#1 test】',
+        readyAt: Date.now(), startedAt: Date.now(), deadline: Date.now() + 120000 }]
+    })
+    const send = async (text: string, key: string) => {
+      await sendTextWithLedger({ store, baseUrl, token: account.botToken, to: 'owner',
+        contextToken: 'private-context', text, key })
+    }
+    const opts = { run: async () => { throw new Error('unexpected CLI') }, log: () => {}, send }
+    const start = Date.now()
+    const d = Dispatcher.open(store, account, opts)!
+    await d.tick()
+    assert.equal(calls.length, 1)
+    assert.ok(d.tasks[0].retryAt! >= start + 90000, 'dispatcher must honor Retry-After')
+    const restarted = Dispatcher.open(store, account, opts)!
+    await restarted.tick()
+    assert.equal(restarted.tasks[0].retryAt, d.tasks[0].retryAt)
+    const fallback = await runCli(['send', '--req', 'r1', '--text', 'answer'], store.dir)
+    assert.equal(fallback.status, 1)
+    assert.match(fallback.stderr, /ILINK_RATE_LIMITED/)
+    const proactive = await runCli(['send', '--text', 'other'], store.dir)
+    assert.equal(proactive.status, 1)
+    const blocked = await send('another', 'other-key').catch(err => err)
+    assert.equal(blocked.retryAt, d.tasks[0].retryAt)
+    assert.equal(calls.length, 1)
+    assert.equal(store.getDeliveredReqs().r1, undefined)
+    assert.equal(store.loadSendLedger()['reply:r1'].status, 'intent')
+    const fp = store.filePath('ilink-cooldown.json')
+    assert.equal(fileMode(fp), 0o600)
+    const raw = fs.readFileSync(fp, 'utf8')
+    assert.ok(!/private-account|local-secret|private-context|owner|answer/.test(raw))
+    // Expire the isolated clock records without waiting 90 seconds.
+    const aged = store.loadSendLedger()
+    assert.equal(aged['reply:r1'].cooldownUntil, d.tasks[0].retryAt)
+    aged['reply:r1'].at -= 86400_000
+    aged['reply:r1'].cooldownUntil = Date.now() - 1
+    store.writeSendLedger(aged)
+    const book = JSON.parse(raw)
+    for (const key of Object.keys(book)) book[key].retryAt = Date.now() - 1
+    store.writeJsonSecure('ilink-cooldown.json', book)
+    const retry = await runCli(['send', '--req', 'r1', '--text', 'answer'], store.dir)
+    assert.equal(retry.status, 0, retry.stderr)
+    await restarted.tick()
+    assert.ok(restarted.tasks[0].deliveredAt)
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[1], calls[0])
+    assert.equal(store.loadSendLedger()['reply:r1'].status, 'sent')
+    assert.ok(!fs.readdirSync(store.dir).some(f => f.endsWith('.lock')))
+  })
+})
+
+test('CLI business 429 does not retry without token and blocks unkeyed bridge sends', async () => {
+  await withSendServer([{ ret: 429 }, { errcode: 429 }], async ({ store, baseUrl, calls }) => {
+    const start = Date.now()
+    const cli = await runCli(['send', '--text', 'a', '--key', 'limit'], store.dir)
+    assert.equal(calls.length, 1)
+    assert.ok(calls[0].withToken)
+    assert.equal(cli.status, 1)
+    assert.match(cli.stderr, /ILINK_RATE_LIMITED/)
+    const opts = { store, baseUrl, token: 'local-secret', to: 'owner', contextToken: 'ctx', text: 'a' }
+    const blocked = await sendTextWithLedger(opts).catch(e => e)
+    assert.ok(blocked.retryAt >= start + 60000)
+    assert.equal(calls.length, 1)
+    const book = JSON.parse(fs.readFileSync(store.filePath('ilink-cooldown.json'), 'utf8'))
+    for (const key of Object.keys(book)) book[key].retryAt = Date.now() - 1
+    store.writeJsonSecure('ilink-cooldown.json', book)
+    const again = Date.now()
+    const err = await sendTextWithLedger({ ...opts, key: 'limit' }).catch(e => e)
+    assert.ok(err.retryAt >= again + 120000)
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[1], calls[0])
+    assert.equal(store.loadSendLedger().limit.status, 'intent')
+  })
+})
+
+test('HTTP date survives tokenless fallback 429 and -14 never triggers a second send', async () => {
+  const deadline = Math.floor(Date.now() / 1000) * 1000 + 180000
+  await withSendServer([{ ret: -14 }, { ret: -2 },
+    { status: 429, retryAfter: new Date(deadline).toUTCString() }], async ({ store, baseUrl, calls }) => {
+    const cli = await runCli(['send', '--text', 'a'], store.dir)
+    assert.match(cli.stderr, /TOKEN_EXPIRED/)
+    assert.equal(calls.length, 1)
+    const err = await sendTextWithLedger({ store, baseUrl, token: 'local-secret',
+      to: 'owner', contextToken: 'ctx', text: 'a', key: 'key' }).catch(e => e)
+    assert.equal(err.retryAt, deadline)
+    assert.deepEqual(calls.map(c => c.withToken), [true, true, false])
+    assert.equal(calls[1].id, calls[2].id)
+    assert.equal(store.loadSendLedger().key.status, 'intent')
+  })
+})
+
+test('cooldown serializes concurrent unkeyed sends and only affects the bound account', async () => {
+  await withSendServer([{ status: 429, retryAfter: '90' }], async ({ store, baseUrl, calls }) => {
+    const opts = { store, baseUrl, token: 'local-secret', to: 'owner', text: 'hello' }
+    const blocked = await Promise.all([sendTextWithLedger(opts).catch(e => e),
+      sendTextWithLedger({ ...opts, to: 'second' }).catch(e => e)])
+    assert.equal(calls.length, 1)
+    assert.ok(blocked[0].retryAt > Date.now())
+    assert.equal(blocked[0].retryAt, blocked[1].retryAt)
+    const original = store.getAccount()!
+    store.saveAccount({ ...original, accountId: 'another-account', botToken: 'different' })
+    await sendTextWithLedger({ ...opts, token: 'different' })
+    store.saveAccount({ ...original, botToken: 'rotated' })
+    const stillBlocked = await sendTextWithLedger({ ...opts, token: 'rotated' }).catch(e => e)
+    assert.equal(stillBlocked.retryAt, blocked[0].retryAt)
+    assert.equal(calls.length, 2)
+  })
+})
+
+test('long reply resumes at the rate-limited chunk, preserving both client IDs', async () => {
+  await withSendServer([{}, { status: 429, retryAfter: '86400' }], async ({ store, baseUrl, calls }) => {
+    const send = () => sendTextWithLedger({ store, baseUrl, token: 'local-secret', to: 'owner',
+      key: 'long', text: 'x'.repeat(3700), contextToken: 'ctx' })
+    const err = await send().catch(e => e)
+    assert.equal(err.outcome, 'rate_limited')
+    assert.equal(store.loadSendLedger()['long-1'].status, 'sent')
+    assert.equal(store.loadSendLedger()['long-2'].status, 'intent')
+    const again = await send().catch(e => e)
+    assert.equal(again.retryAt, err.retryAt)
+    assert.equal(calls.length, 2)
+    const aged = store.loadSendLedger()
+    for (const key of ['long-1', 'long-2']) {
+      assert.equal(aged[key].cooldownUntil, err.retryAt)
+      aged[key].at -= 86400_000
+      aged[key].cooldownUntil = Date.now() - 1
+    }
+    store.writeSendLedger(aged)
+    const book = JSON.parse(fs.readFileSync(store.filePath('ilink-cooldown.json'), 'utf8'))
+    for (const key of Object.keys(book)) book[key].retryAt = Date.now() - 1
+    store.writeJsonSecure('ilink-cooldown.json', book)
+    const done = await send()
+    assert.deepEqual(done.results.map(r => r.skipped), [true, false])
+    assert.equal(calls.length, 3)
+    assert.equal(calls[1].id, calls[2].id)
+    assert.ok(calls[0].id !== calls[1].id)
+    assert.deepEqual(store.readJson('ilink-cooldown.json', null), {})
+  })
 })
