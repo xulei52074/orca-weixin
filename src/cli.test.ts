@@ -5,6 +5,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
+import { Dispatcher } from './dispatcher'
+import { StateStore } from './state'
+import { sendTextWithLedger } from './send'
 
 const CLI_PATH = fileURLToPath(new URL('../bin/orca-weixin.mjs', import.meta.url))
 
@@ -485,5 +488,69 @@ test('CLI health, stats, preflight, prune-media, and watchdog report expected ex
     assert.equal(fs.existsSync(fresh), true)
   } finally {
     fs.rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+test('dispatcher and CLI share prefixed 3600 boundary keys and suppress timeout after CLI delivery', async () => {
+  const dir = tempDir('weixin-cli-dispatch-')
+  const store = new StateStore(dir)
+  const bubbles: string[] = []
+  const server = http.createServer((req, res) => {
+    let data = ''
+    req.setEncoding('utf8')
+    req.on('data', part => { data += part })
+    req.on('end', () => {
+      bubbles.push(JSON.parse(data).msg.item_list[0].text_item.text)
+      res.end('{"ret":0}')
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const addr = server.address()
+    if (!addr || typeof addr === 'string') throw new Error('test server not listening')
+    const baseUrl = 'http://127.0.0.1:' + addr.port
+    const account = { ownerUserId: 'owner', accountId: 'wx', botToken: 'local', baseUrl,
+      cdnBaseUrl: baseUrl, savedAt: new Date().toISOString() }
+    store.saveAccount(account)
+    store.saveConfig({ dispatcher: { enabled: true, ownerUserId: 'owner' }, routingMode: 'unified' })
+    const body = 'z'.repeat(3600)
+    let seq = 0
+    const d = Dispatcher.open(store, account, {
+      check: () => '', log: (_, error) => { throw error },
+      run: async args => {
+        if (args[1] === 'list') return JSON.stringify({ terminals: [{ handle: 'term_wx', title: 'WeChat' }] })
+        if (args[1] === 'chats') return '{"chats":[]}'
+        if (args[1] === 'send') return JSON.stringify({ messageId: 'req_' + ++seq, chatId: 'chat_' + seq })
+        return JSON.stringify({ messages: [{
+          id: 'a', type: 'status', thread_id: 'req_' + seq, from_handle: 'bot:Entry', body
+        }] })
+      },
+      send: async (text, key) => {
+        await sendTextWithLedger({ store, baseUrl, token: 'local', to: 'owner', text, key })
+      }
+    })!
+    for (const n of [1, 2]) {
+      d.enqueue('Entry', false, { msgId: String(n), createdAt: Date.now(), text: '查询',
+        quoteSummary: '', downloaded: [], failedMedia: [] }, 0)
+      await d.pump()
+      if (n === 2) await d.tick()
+      const result = await runCli(['send', '--req', 'req_' + n, '--text', body], dir)
+      assert.equal(result.status, 0, result.stderr)
+      if (n === 1) d.tasks[0].deadline = 1 // even an overdue request is already delivered
+      await d.tick()
+      assert.equal(bubbles.length, n * 2)
+      assert.equal(bubbles.slice(-2).join(''), '【#' + n + ' 查询】\n' + body)
+      const ledger = store.loadSendLedger()
+      assert.equal(ledger['reply:req_' + n + '-1'].status, 'sent')
+      assert.equal(ledger['reply:req_' + n + '-2'].status, 'sent')
+      assert.equal(ledger['reply:req_' + n], undefined)
+    }
+    assert.equal(d.activeCount, 0)
+    assert.deepEqual(store.getPendingReqs(), {})
+    assert.equal(fs.existsSync(store.filePath('reply-state.lock')), false)
+    assert.equal(fs.existsSync(store.filePath('dispatch-queue.lock')), false)
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })

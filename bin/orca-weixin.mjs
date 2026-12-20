@@ -221,6 +221,7 @@ function appendSendAudit(entry) {
   try {
     fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
     const line = { ts: Date.now(), ...entry };
+    if (line.error && !/^SEND_TEXT_(EMPTY|LOOKS_LIKE_FLAG)$/.test(line.error)) line.error = "send_failed";
     fs.appendFileSync(SEND_AUDIT_FILE, `${JSON.stringify(line)}\n`, { encoding: "utf-8", mode: 0o600 });
     try {
       fs.chmodSync(SEND_AUDIT_FILE, 0o600);
@@ -609,6 +610,12 @@ function mediaDescriptorForPath(filePath) {
 }
 
 async function cmdSend(args) {
+  // Serialize an entire response, not just individual chunks, with the bridge.
+  if (!args.includes("--req")) return sendArgs(args);
+  return withFileLock(path.join(STATE_DIR, "dispatch-reply.lock"), () => sendArgs(args));
+}
+
+async function sendArgs(args) {
   const account = readJson(ACCOUNT_FILE, null);
   if (!account?.botToken) {
     throw new Error(`WeChat ClawBot not logged in (missing ${ACCOUNT_FILE}). Open the WeChat ClawBot panel in Orca to scan QR first.`);
@@ -642,6 +649,27 @@ async function cmdSend(args) {
   const baseUrl = account.baseUrl || DEFAULT_BASE_URL;
   const cdnBaseUrl = account.cdnBaseUrl || DEFAULT_CDN_BASE_URL;
   const contextToken = contextTokens[to];
+  const queueFile = path.join(STATE_DIR, "dispatch-queue.json");
+  const queue = fs.existsSync(queueFile) ? JSON.parse(fs.readFileSync(queueFile, "utf8")) : null;
+  const task = reqId && queue?.tasks.find(t => t.requestId === reqId);
+  if (reqId && !task && readJson(CONFIG_FILE, {}).dispatcher?.enabled) {
+    throw new Error("Unknown dispatcher request, refusing unprefixed fallback");
+  }
+  if (task) {
+    if (queue.owner !== account.ownerUserId || queue.account !== account.accountId || to !== queue.owner ||
+        explicitKey || files.length || !task.prefix || !text.trim()) {
+      throw new Error("Dispatcher fallback requires an owner-only text reply with --req");
+    }
+    if (task.deliveredAt || readJson(DELIVERED_REQS_FILE, {})[reqId]) {
+      console.log("SEND_ALREADY_SENT");
+      return;
+    }
+    const late = task.lateUntil || (task.status === "running" && Date.now() >= task.deadline);
+    if (late && Date.now() >= task.deadline + 86400000) throw new Error("Dispatcher reply expired");
+    const label = late ? `【#${task.id} 迟到回复】` : task.prefix;
+    const body = (task.reply || text).trim();
+    text = body.startsWith(label + "\n") ? body : label + "\n" + body;
+  }
   const trimmedText = text.trim();
   const chunks = trimmedText ? splitLongText(trimmedText) : [];
   const filePaths = files.filter(Boolean);
@@ -818,26 +846,33 @@ async function cmdSend(args) {
 
   if (reqId) {
     try {
-      const delivered = readJson(DELIVERED_REQS_FILE, {});
-      delivered[reqId] = Date.now();
-      writeJsonSecure(DELIVERED_REQS_FILE, delivered);
+      await withFileLock(path.join(STATE_DIR, "reply-state.lock"), () => {
+        try {
+          const delivered = readJson(DELIVERED_REQS_FILE, {});
+          delivered[reqId] = Date.now();
+          writeJsonSecure(DELIVERED_REQS_FILE, delivered);
+        } catch (err) {
+          warnStateWrite("delivered-reqs", err);
+        }
+        try {
+          const pending = readJson(PENDING_REQS_FILE, {});
+          if (pending && reqId in pending) {
+            delete pending[reqId];
+            writeJsonSecure(PENDING_REQS_FILE, pending);
+          }
+        } catch (err) {
+          warnStateWrite("pending-reqs", err);
+        }
+      });
     } catch (err) {
-      warnStateWrite("delivered-reqs", err);
-    }
-    try {
-      const pending = readJson(PENDING_REQS_FILE, {});
-      if (pending && reqId in pending) {
-        delete pending[reqId];
-        writeJsonSecure(PENDING_REQS_FILE, pending);
-      }
-    } catch (err) {
-      warnStateWrite("pending-reqs", err);
+      warnStateWrite("reply-state", err);
     }
   }
 
   try {
     const typingTickets = readJson(TYPING_TICKETS_FILE, {});
-    if (typingTickets[to]) {
+    if (typingTickets[to] && !queue?.tasks.some(t => !t.deliveredAt && t.requestId !== reqId &&
+          (["running", "queued", "dispatching"].includes(t.status) || t.reply))) {
       await apiPost(
         baseUrl,
         "ilink/bot/sendtyping",
@@ -891,6 +926,22 @@ function readActivePendingReqs() {
     .sort((a, b) => a.createdAt - b.createdAt);
 }
 
+function dispatcherStatus() {
+  const file = readJsonStrict(path.join(STATE_DIR, "dispatch-queue.json"));
+  const enabled = readJson(CONFIG_FILE, {}).dispatcher?.enabled === true;
+  if (file.exists && !Array.isArray(file.value?.tasks)) return { enabled, corrupt: true };
+  const tasks = file.value?.tasks ?? [];
+  return {
+    enabled,
+    queued: tasks.filter(t => t.status === "queued").length,
+    active: tasks.filter(t => ["running", "dispatching"].includes(t.status)).length,
+    late: tasks.filter(t => t.status === "late_watch").length,
+    held: tasks.filter(t => t.hold).map(t => t.id),
+    outbox: tasks.filter(t => t.reply).length,
+    paused: fs.existsSync(path.join(STATE_DIR, "dispatcher-paused")) ? "manual" : file.value?.pauseReason || "",
+  };
+}
+
 function cmdStatus() {
   const account = readJson(ACCOUNT_FILE, null);
   const config = readJson(CONFIG_FILE, {});
@@ -906,6 +957,7 @@ function cmdStatus() {
         baseUrl: account?.baseUrl || DEFAULT_BASE_URL,
         savedAt: account?.savedAt || null,
         syncBufPresent: Boolean(syncBuf?.get_updates_buf),
+        dispatcher: dispatcherStatus(),
         pendingCount: pending.length,
         pendingReqsFile: PENDING_REQS_FILE,
         config,
@@ -926,6 +978,7 @@ function cmdPending() {
         pendingReqsFile: PENDING_REQS_FILE,
         syncBufPresent: Boolean(syncBuf?.get_updates_buf),
         count: pending.length,
+        dispatcher: dispatcherStatus(),
         pending,
       },
       null,
@@ -1010,6 +1063,9 @@ async function cmdHealth(args) {
     lines.push("poll: no poll-state.json yet (listener has not run)");
   }
 
+  const dispatcher = dispatcherStatus();
+  if (dispatcher.corrupt) warnings.push("dispatch-queue.json is corrupt");
+  if (dispatcher.enabled) lines.push("dispatcher: " + JSON.stringify(dispatcher));
   const pendingRes = readJsonStrict(PENDING_REQS_FILE);
   if (
     pendingRes.exists &&
@@ -1208,6 +1264,7 @@ function cmdStats() {
           count: seenRes.ok && Array.isArray(seenRes.value) ? seenRes.value.length : 0,
           corrupt: seenCorrupt,
         },
+        dispatcher: dispatcherStatus(),
         pending: {
           count: pending.length,
           corrupt: pendingCorrupt,

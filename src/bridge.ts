@@ -1,4 +1,5 @@
-import { execFileSync } from 'node:child_process'
+import { Dispatcher, type AsyncOrca, type InboundBatchItem } from './dispatcher'
+import { execFile, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -181,11 +182,13 @@ export interface WeixinBridgeOptions {
   cliPath?: string
   fetchFn?: FetchLike
   runOrca?: RunOrcaFn
+  runOrcaAsync?: AsyncOrca
   onStateChange?: (snapshot: WeixinSnapshot) => void
   onNotify?: (title: string, body: string) => void
   onLog?: (message: string) => void
   /** Quiet window (ms) used to coalesce a burst of owner messages; 0 disables. */
   coalesceWindowMs?: number
+  resourceCheck?: (dir: string) => string
   /** Continuous poll failure duration (ms) before alerting the owner. */
   pollFailureAlertMs?: number
   pollRetryBaseDelayMs?: number
@@ -209,15 +212,6 @@ interface FailedMedia {
   error: string
 }
 
-interface InboundBatchItem {
-  msgId: string
-  createdAt: number
-  text: string
-  quoteSummary: string
-  downloaded: DownloadedMedia[]
-  failedMedia: FailedMedia[]
-}
-
 interface InboundBatch {
   fromUserId: string
   targetBot: string
@@ -228,6 +222,17 @@ interface InboundBatch {
   items: InboundBatchItem[]
   timer: ReturnType<typeof setTimeout> | null
 }
+
+const defaultAsyncOrca: AsyncOrca = (args, opts) => new Promise((resolve, reject) => {
+  const orcaBin = resolveOrcaBin()
+  execFile(orcaBin, args, {
+    env: buildOrcaEnv({ orcaBin }), encoding: 'utf8', timeout: opts?.timeoutMs ?? 8_000,
+    maxBuffer: 8 * 1024 * 1024
+  }, (error, stdout, stderr) => {
+    if (error) reject(new Error(/quota|rate.?limit|429|额度|配额/i.test(stderr + stdout) ? 'quota' : 'Orca CLI error'))
+    else resolve(stdout)
+  })
+})
 
 function defaultRunOrca(args: string[], opts: { timeoutMs?: number } = {}): string {
   const orcaBin = resolveOrcaBin()
@@ -359,6 +364,7 @@ export class WeixinBridgeService {
   private readonly cliPath: string
   private readonly fetchFn: FetchLike
   private readonly runOrca: RunOrcaFn
+  private readonly asyncOrca: AsyncOrca
   private readonly onStateChange?: (snapshot: WeixinSnapshot) => void
   private readonly onNotify?: (title: string, body: string) => void
   private readonly onLog?: (message: string) => void
@@ -383,6 +389,8 @@ export class WeixinBridgeService {
   private updatesTask: Promise<void> | null = null
   private forwarderTask: Promise<void> | null = null
   private stopPromise: Promise<WeixinSnapshot> | null = null
+  private dispatcher: Dispatcher | null = null
+  private readonly resourceCheck?: (dir: string) => string
   private pendingReqs = new Map<string, PendingReqMeta>()
   private terminals: OrcaTerminalInfo[] = []
   private terminalsAt = 0
@@ -393,10 +401,12 @@ export class WeixinBridgeService {
 
   constructor(opts: WeixinBridgeOptions = {}) {
     this.store = new StateStore(opts.stateDir)
+    this.resourceCheck = opts.resourceCheck
     this.assetsDir = opts.assetsDir ?? DEFAULT_ASSETS_DIR
     this.cliPath = opts.cliPath ?? DEFAULT_CLI_PATH
     this.fetchFn = opts.fetchFn ?? fetch
     this.runOrca = opts.runOrca ?? defaultRunOrca
+    this.asyncOrca = opts.runOrcaAsync ?? (opts.runOrca ? async (...args) => opts.runOrca!(...args) : defaultAsyncOrca)
     this.onStateChange = opts.onStateChange
     this.onNotify = opts.onNotify
     this.onLog = opts.onLog
@@ -411,31 +421,12 @@ export class WeixinBridgeService {
     this.onLog?.(`[weixin] ${msg}`)
   }
 
-  /** Append the full failure (argv + stdout + stderr) to <state>/errors.log; returns the path. */
-  private writeErrorLog(kind: string, err: unknown, extra: Record<string, unknown> = {}): string {
-    const e = err as {
-      orcaArgv?: string[]
-      orcaStderr?: string
-      orcaStdout?: string
-      orcaStatus?: number | null
-      orcaCode?: string
-      message?: string
-      stack?: string
-    }
+  // Whitelist metadata only: argv, stderr, stacks and media errors can contain
+  // message bodies, local paths and tokens.
+  private writeErrorLog(kind: string, err: unknown, _extra: Record<string, unknown> = {}): string {
     const file = this.store.filePath('errors.log')
-    const block = [
-      `=== ${new Date().toISOString()} [${kind}]`,
-      JSON.stringify(extra),
-      e?.orcaArgv ? `argv: ${e.orcaArgv.join(' ')}` : '',
-      e?.orcaStatus != null ? `exit: ${e.orcaStatus}${e?.orcaCode ? ` (${e.orcaCode})` : ''}` : '',
-      e?.orcaStderr ? `stderr: ${e.orcaStderr}` : '',
-      e?.orcaStdout ? `stdout: ${e.orcaStdout.slice(0, 4000)}` : '',
-      `message: ${e?.message || String(err)}`,
-      e?.stack && !e?.orcaStderr ? e.stack : '',
-      ''
-    ]
-      .filter(Boolean)
-      .join('\n')
+    const code = String((err as NodeJS.ErrnoException)?.code ?? '')
+    const block = `=== ${new Date().toISOString()} [${kind}] ${/^E[A-Z_]{2,25}$/.test(code) ? code : 'failed'}`
     try {
       this.store.ensureDirs()
       try {
@@ -472,9 +463,9 @@ export class WeixinBridgeService {
     return 'unbound'
   }
 
-  refreshBots(): OrcaBotInfo[] {
+  async refreshBots(): Promise<OrcaBotInfo[]> {
     try {
-      const raw = this.runOrca(['bot', 'list', '--json'], { timeoutMs: 8_000 })
+      const raw = await this.asyncOrca(['bot', 'list', '--json'], { timeoutMs: 8_000 })
       const parsed = JSON.parse(raw) as { result?: { bots?: OrcaBotInfo[] }; bots?: OrcaBotInfo[] }
       const list = parsed?.result?.bots ?? parsed?.bots ?? []
       if (Array.isArray(list)) {
@@ -981,6 +972,10 @@ export class WeixinBridgeService {
   // Listener Daemon Lifecycle
   // -------------------------------------------------------------------------
 
+  getDispatcherSummary(): string {
+    return this.dispatcher?.summary() ?? ''
+  }
+
   /** Inspect currently tracked pending replies (persisted across stop/upgrade). */
   getPendingRequests(): PendingReqEntry[] {
     const delivered = this.store.getDeliveredReqs()
@@ -1016,13 +1011,31 @@ export class WeixinBridgeService {
     if (this.running) return this.getSnapshot()
 
     this.lastError = null
+    try {
+      if (!account.ownerUserId?.trim()) throw new Error('缺少绑定 ownerUserId，拒绝自动认主，请核实绑定。')
+      this.dispatcher = Dispatcher.open(this.store, account, {
+        run: this.asyncOrca,
+        check: this.resourceCheck,
+        log: (event, err) => this.writeErrorLog(event, err),
+        send: async (text, key) => {
+          const to = account.ownerUserId
+          await this.sendWeixinText(account, {
+            to, text, key, contextToken: this.store.getContextTokens()[to], direction: 'reply'
+          })
+        }
+      })
+    } catch (err) {
+      this.lastError = err instanceof SyntaxError ? '本地配置或调度队列损坏，拒绝启动' : String(err)
+      this.onNotify?.('微信监听未启动', this.lastError)
+      return this.emit()
+    }
     this.tokenExpired = false
-    this.refreshBots()
+    await this.refreshBots()
 
     // Reload any pending replies persisted before a stop or same-binding upgrade.
     this.pendingReqs.clear()
     for (const [reqId, meta] of Object.entries(this.store.getPendingReqs())) {
-      this.pendingReqs.set(reqId, meta)
+      if (!this.dispatcher?.tasks.some(t => t.requestId === reqId)) this.pendingReqs.set(reqId, meta)
     }
 
     const baseUrl = account.baseUrl || DEFAULT_BASE_URL
@@ -1035,6 +1048,8 @@ export class WeixinBridgeService {
     this.updatesAbort = updatesAbort
     this.forwarderAbort = forwarderAbort
     this.running = true
+    const ticket = this.dispatcher?.activeCount && this.store.getTypingTickets()[account.ownerUserId]
+    if (ticket) this.startTypingKeeper(baseUrl, account.botToken, account.ownerUserId, ticket)
     this.savePollStateNow({ running: true, lastError: null })
 
     this.store.appendActivity({
@@ -1085,16 +1100,17 @@ export class WeixinBridgeService {
         this.forwarderTask = null
       }
 
+      await this.dispatcher?.idle()
       // 3. Flush ready replies already in orchestration inbox before shutting down.
       //    Unfinished requests stay persisted in pending-reqs.json so a same-binding restart/upgrade
       //    can seamlessly pick them up.
-      if (wasRunning && account?.botToken && this.pendingReqs.size > 0) {
+      if (wasRunning && account?.botToken && (this.pendingReqs.size || this.dispatcher)) {
         await this.pollOrcaInboxOnce(account)
         const drainTimeoutMs = Math.max(0, opts.drainTimeoutMs ?? 0)
-        if (drainTimeoutMs > 0 && this.pendingReqs.size > 0) {
+        if (drainTimeoutMs > 0 && this.getPendingRequests().length > 0) {
           const pollIntervalMs = Math.max(50, opts.pollIntervalMs ?? 500)
           const deadline = Date.now() + drainTimeoutMs
-          while (this.pendingReqs.size > 0 && Date.now() < deadline) {
+          while (this.getPendingRequests().length > 0 && Date.now() < deadline) {
             const waitMs = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()))
             if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs))
             await this.pollOrcaInboxOnce(account)
@@ -1160,6 +1176,7 @@ export class WeixinBridgeService {
     this.cancelQrInternal()
     await this.stop()
     this.pendingReqs.clear()
+    this.dispatcher = null
     this.store.clearAccount()
     this.tokenExpired = false
     this.lastError = null
@@ -1195,7 +1212,7 @@ export class WeixinBridgeService {
     }).catch(() => {})
 
     const timer = setInterval(() => {
-      if (!this.running || Date.now() - startedAt > 90_000) {
+      if (!this.running || (!this.dispatcher?.activeCount && Date.now() - startedAt > 90_000)) {
         this.clearTypingTimer(userId)
         return
       }
@@ -1221,6 +1238,7 @@ export class WeixinBridgeService {
   }
 
   private async stopTypingNow(baseUrl: string, token: string, userId: string): Promise<void> {
+    if (this.dispatcher?.activeCount) return
     this.clearTypingTimer(userId)
     const tickets = this.store.getTypingTickets()
     if (tickets[userId]) {
@@ -1969,6 +1987,8 @@ export class WeixinBridgeService {
         const newSeenIds: string[] = []
         const batchSeen = new Set<string>()
         for (const msg of resp.msgs ?? []) {
+          const fromUserId = (msg.from_user_id || '').trim()
+          if (msg.message_type !== MessageType.BOT && (!account.ownerUserId || fromUserId !== account.ownerUserId)) continue
           const msgId =
             msg.message_id ||
             msg.item_list?.find((i) => i.msg_id)?.msg_id ||
@@ -1981,19 +2001,6 @@ export class WeixinBridgeService {
           if (msg.message_type === MessageType.BOT) {
             this.cacheBotEcho(msg)
             continue
-          }
-          const fromUserId = (msg.from_user_id || '').trim()
-          if (!fromUserId) continue
-
-          // Strict security: lock allowFrom exclusively to the bound ownerUserId
-          if (account.ownerUserId && fromUserId !== account.ownerUserId) {
-            this.log(`Ignoring message from unauthorized sender: ${maskUserId(fromUserId)}`)
-            continue
-          }
-          if (!account.ownerUserId) {
-            account.ownerUserId = fromUserId
-            this.store.saveAccount(account)
-            this.emit()
           }
           if (msg.context_token) {
             this.store.setContextToken(fromUserId, msg.context_token)
@@ -2018,11 +2025,15 @@ export class WeixinBridgeService {
               )
             }
           }
+          if (!res.ok && this.dispatcher?.enabled) throw new Error('seen-ids 未落盘，保留游标')
           for (const id of newSeenIds) seenSet.add(id)
         }
         if (nextUpdatesBuf !== null) {
+          this.store.saveSyncBuf(nextUpdatesBuf)
           getUpdatesBuf = nextUpdatesBuf
-          this.store.saveSyncBuf(getUpdatesBuf)
+        }
+        if (this.dispatcher?.enabled && this.running) {
+          void this.dispatcher.pump().catch(err => this.writeErrorLog('dispatcherPump', err))
         }
         if (signal.aborted) break
         if (newSeenIds.length === 0 && Date.now() - pollStartedAt < 100) {
@@ -2071,7 +2082,7 @@ export class WeixinBridgeService {
     this.cacheInboundQuote(msg, msgId, text, downloaded)
     if (!text && downloaded.length === 0 && failedMedia.length === 0) return
 
-    this.refreshBots()
+    await this.refreshBots()
     const cfg = this.store.getConfig()
     const entryBot = resolveEntryBotName(this.bots, cfg.entryBot)
     const defaultBot = resolveDefaultBotName(this.bots, cfg.defaultBot, cfg.entryBot)
@@ -2081,12 +2092,13 @@ export class WeixinBridgeService {
       routeInfo.kind === 'switch_agent' ||
       (routeInfo.kind === 'route' && routeInfo.explicit)
 
+    if (isImmediateDirective && this.dispatcher?.enabled) this.dispatcher.flushWindow()
     if (isImmediateDirective && this.inboundBatches.has(fromUserId)) {
       await this.flushInboundBatch(fromUserId, account)
     }
 
     if (routeInfo.kind === 'list_agents') {
-      const reply = formatAgentsListReply({
+      const reply = (this.dispatcher?.enabled ? '并发已开启，独立查询请加“只读 ”前缀。\n' : '') + formatAgentsListReply({
         routingMode: cfg.routingMode,
         entryBot,
         defaultBot,
@@ -2127,7 +2139,9 @@ export class WeixinBridgeService {
       await this.sendWeixinText(account, {
         to: fromUserId,
         text:
-          cfg.routingMode === 'unified'
+          this.dispatcher?.enabled
+            ? `✅ 默认回答切换为：${resolved}（并发子会话）。`
+            : cfg.routingMode === 'unified'
             ? `✅ 已将默认回答切换为：${resolved}\n所有消息仍统一汇总在 Orca 的 ${entryBot} 主窗口展示。`
             : `✅ 已将默认回答切换为：${resolved}（直达子会话模式）。`,
         contextToken: msg.context_token,
@@ -2180,7 +2194,9 @@ export class WeixinBridgeService {
       return
     }
 
-    await this.ensureTyping(account, fromUserId, msg.context_token)
+    if (!this.dispatcher?.enabled || !this.typingTimers.has(fromUserId)) {
+      await this.ensureTyping(account, fromUserId, msg.context_token)
+    }
     const item: InboundBatchItem = {
       msgId,
       createdAt: msg.create_time_ms || Date.now(),
@@ -2189,6 +2205,11 @@ export class WeixinBridgeService {
       downloaded,
       failedMedia
     }
+    if (this.dispatcher?.enabled) {
+      this.dispatcher.enqueue(targetBot, explicit, item, this.resolveCoalesceWindowMs())
+      return
+    }
+
     const contextToken =
       msg.context_token || this.store.getContextTokens()[fromUserId] || ''
 
@@ -2259,12 +2280,24 @@ export class WeixinBridgeService {
     const baseUrl = account.baseUrl || DEFAULT_BASE_URL
     const token = account.botToken
     let forwarded = 0
+    if (this.dispatcher) {
+      try {
+        await this.dispatcher.tick()
+        if (!this.pendingReqs.size && !this.inboundBatches.size && this.dispatcher.activeCount === 0 && this.typingTimers.has(account.ownerUserId)) {
+          await this.stopTypingNow(baseUrl, token, account.ownerUserId)
+        }
+        if (this.dispatcher.enabled && this.running) void this.dispatcher.pump().catch(err => this.writeErrorLog('dispatcherPump', err))
+      } catch (err) {
+        this.writeErrorLog('dispatcherTick', err)
+      }
+      if (!this.pendingReqs.size) return 0
+    }
 
     try {
       // Read every mailbox on this Orca: a plugin worker has no terminal identity, and the
       // terminal used as sender may be gone by the time the bot answers. Replies are matched
       // back to the request this bridge issued, so other agents' mail is ignored below.
-      const raw = this.runOrca(
+      const raw = await this.asyncOrca(
         ['orchestration', 'inbox', '--json', '--full', '--limit', '80'],
         { timeoutMs: 10_000 }
       )
@@ -2323,7 +2356,7 @@ export class WeixinBridgeService {
 
         const latestAccount = this.store.getAccount()
         const toUserId = reqMeta?.fromUserId || latestAccount?.ownerUserId || account.ownerUserId
-        if (!toUserId) continue
+        if (!toUserId || (this.dispatcher && toUserId !== account.ownerUserId)) continue
 
         const contextToken = this.store.getContextTokens()[toUserId]
         const cfg = this.store.getConfig()
@@ -2355,7 +2388,9 @@ export class WeixinBridgeService {
         })
         this.emit()
       }
-    } catch {}
+    } catch (err) {
+      this.writeErrorLog('inbox', err)
+    }
     return forwarded
   }
 

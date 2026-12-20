@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { assert, test } from 'orca/testing'
+import { Dispatcher } from './dispatcher'
 import { WeixinBridgeService, type WeixinBridgeOptions } from './bridge'
 import { MessageItemType, encryptAesEcb, type FetchLike } from './ilink'
 import type { AccountRecord } from './state'
@@ -758,4 +759,538 @@ test('quote cache restores quoted messages for inbound, bot echoes, and outbound
       fs.rmSync(root, { recursive: true, force: true })
     }
   })
+})
+
+function ownerMessage(id: string, text: string, from = 'owner') {
+  return {
+    message_id: id, from_user_id: from, message_type: 1, context_token: 'ctx',
+    item_list: [{ type: MessageItemType.TEXT, text_item: { text } }]
+  }
+}
+
+function answer(n: number) {
+  return {
+    id: 'ans_' + n, type: 'status', from_handle: 'bot:Entry', body: '答案' + n,
+    ...(n === 1 ? { thread_id: 'msg_req_1' } : { payload: { requestId: 'msg_req_' + n, botAnswer: { from: 'Entry' } } })
+  }
+}
+
+test('Phase 0: two mocked --chat new questions outstanding, reverse inbox replies matched once', async () => {
+  const root = tempDir('weixin-phase0-')
+  const calls: string[][] = []
+  const sent: string[] = []
+  const inbox: Record<string, unknown>[] = []
+  const msgs = [ownerMessage('p1', '问题1'), ownerMessage('p2', '问题2')]
+  const bridge = new WeixinBridgeService({
+    stateDir: root, coalesceWindowMs: 0,
+    runOrca: makeRunOrca({ calls, prompts: [], sendSeq: { n: 0 }, inbox: () => inbox }),
+    async fetchFn(url, init) {
+      if (String(url).endsWith('/getupdates')) {
+        return msgs.length ? Response.json({ msgs: msgs.splice(0) }) : hangUntilAbort(init)
+      }
+      if (String(url).endsWith('/sendmessage')) {
+        sent.push(JSON.parse(String(init?.body)).msg.item_list[0].text_item.text)
+      }
+      return Response.json({ ret: 0 })
+    }
+  })
+  try {
+    saveBoundAccount(bridge)
+    bridge.store.saveConfig({ routingMode: 'direct' })
+    await bridge.start()
+    await waitUntil(() => bridge.getPendingRequests().length === 2, 1500, 'two outstanding requests')
+    const sends = calls.filter(a => a[1] === 'send')
+    assert.equal(sends.length, 2)
+    for (const args of sends) {
+      assert.equal(args[args.indexOf('--chat') + 1], 'new')
+      assert.equal(args[args.indexOf('--type') + 1], 'question')
+    }
+    inbox.push(answer(2), answer(1), answer(2))
+    await bridge.stop()
+    assert.deepEqual(sent, ['答案2', '答案1'])
+    assert.equal(bridge.getPendingRequests().length, 0)
+  } finally {
+    await bridge.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+function dispatcherFixture(root: string) {
+  const calls: string[][] = []
+  const sent: string[] = []
+  const prompts: string[] = []
+  const inbox: Record<string, unknown>[] = []
+  const msgs: ReturnType<typeof ownerMessage>[] = []
+  const chats: { title: string; id: string }[] = []
+  const seq = { n: 0 }
+  const mock = makeRunOrca({ prompts, sendSeq: seq, inbox: () => inbox })
+  const fixture = {
+    calls, sent, prompts, inbox, msgs, chats,
+    typing: [] as number[],
+    error: '', pressure: '', rejectReply: false, state: 'absent', checks: [] as string[], inboxArgs: [] as string[][],
+    bridge(windowMs = 0) {
+      return new WeixinBridgeService({
+        stateDir: root, coalesceWindowMs: windowMs,
+        resourceCheck: () => fixture.pressure,
+        runOrca(args) {
+          if (args[1] === 'request-show') {
+            fixture.checks.push(args[args.indexOf('--request') + 1])
+            return JSON.stringify({ result: { state: fixture.state } })
+          }
+          if (args[1] === 'inbox') fixture.inboxArgs.push(args)
+          if (args[1] === 'chats') return JSON.stringify({ result: { chats } })
+          if (args[1] !== 'send') return mock!(args)
+          calls.push(args)
+          if (fixture.error) throw new Error(fixture.error)
+          if (args[args.indexOf('--chat') + 1] === 'new') {
+            chats.push({ title: args[args.indexOf('--subject') + 1], id: 'chat-' + (chats.length + 1) })
+          }
+          return mock!(args)
+        },
+        async fetchFn(url, init) {
+          if (String(url).endsWith('/getupdates')) {
+            return msgs.length ? Response.json({ msgs: msgs.splice(0) }) : hangUntilAbort(init)
+          }
+          if (String(url).endsWith('/getconfig')) return Response.json({ typing_ticket: 'ticket' })
+          if (String(url).endsWith('/sendtyping')) fixture.typing.push(JSON.parse(String(init?.body)).status)
+          if (String(url).endsWith('/sendmessage')) {
+            if (fixture.rejectReply) throw new Error('offline')
+            sent.push(JSON.parse(String(init?.body)).msg.item_list[0].text_item.text)
+          }
+          return Response.json({ ret: 0 })
+        }
+      })
+    }
+  }
+  return fixture
+}
+
+test('dispatcher: two slots, write serialization, chat reuse, restart, out-of-order delivery and rollback', async () => {
+  const root = tempDir('weixin-slots-')
+  const f = dispatcherFixture(root)
+  let bridge = f.bridge()
+  try {
+    saveBoundAccount(bridge)
+    bridge.store.saveConfig({ dispatcher: { enabled: true, ownerUserId: 'owner' } })
+    f.msgs.push(ownerMessage('bad', '非主人', 'other'), ownerMessage('a', '修改代码'),
+      ownerMessage('b', '更新记忆'), ownerMessage('c', '只读 查询天气'), ownerMessage('d', '只读 当前时间'))
+    await bridge.start()
+    await waitUntil(() => bridge.store.loadSeenIds().ids.includes('d'), 1600, 'queue persisted')
+    await waitUntil(() => f.calls.length === 2, 2000, 'two parallel calls')
+    assert.equal(f.calls.length, 2)
+    assert.match(f.prompts[1], /禁止写文件、修改记忆、调用写工具/)
+    assert.ok(!bridge.store.loadSeenIds().ids.includes('bad'))
+    assert.match(f.prompts[0], /修改代码/)
+    assert.match(f.prompts[1], /查询天气/)
+    assert.equal(f.chats.length, 2)
+    assert.ok(f.chats[0].title !== f.chats[1].title)
+    await bridge.stop()
+    bridge.store.clearPendingReqs() // crash between the queue receipt and pending projection
+    bridge = f.bridge()
+    f.inbox.push(answer(2), answer(2), answer(1))
+    f.msgs.push(ownerMessage('a', '修改代码'))
+    await bridge.start()
+    await waitUntil(() => f.calls.length >= 4, 3500, 'queue resumed')
+    assert.equal(f.calls.length, 4)
+    assert.equal(f.chats.length, 2)
+    assert.ok(f.calls.slice(2).every(a => a.includes('chat-1') || a.includes('chat-2')))
+    assert.deepEqual(f.sent, ['【#3 只读 查询天气】\n答案2', '【#1 修改代码】\n答案1'])
+    assert.ok(f.prompts.slice(2).some(p => p.includes('更新记忆')))
+    f.inbox.push(answer(3), answer(4))
+    await bridge.stop()
+    assert.ok(f.inboxArgs.every(a => a.includes('--terminal')))
+    assert.equal(f.sent.length, 4)
+    assert.equal(bridge.getPendingRequests().length, 0)
+    bridge.store.saveConfig({ dispatcher: { enabled: false } })
+    bridge = f.bridge()
+    f.msgs.push(ownerMessage('e', '单通道'))
+    await bridge.start()
+    await waitUntil(() => f.calls.length === 5, 1500, 'legacy send')
+    assert.ok(!f.calls[4].includes('--chat'))
+    f.inbox.push(answer(5))
+    await bridge.stop()
+    assert.equal(f.sent[4], '答案5')
+  } finally {
+    await bridge.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('dispatcher: refuse missing or mismatched owner and corrupt queue before polling', async () => {
+  const root = tempDir('weixin-owner-')
+  const f = dispatcherFixture(root)
+  const bridge = f.bridge()
+  try {
+    const account = saveBoundAccount(bridge)
+    bridge.store.saveConfig({ dispatcher: { enabled: true, ownerUserId: 'other' } })
+    assert.match((await bridge.start()).lastError ?? '', /ownerUserId/)
+    bridge.store.saveConfig({ dispatcher: { enabled: true, ownerUserId: 'owner' } })
+    bridge.store.saveAccount({ ...account, ownerUserId: '' })
+    assert.equal((await bridge.start()).running, false)
+    bridge.store.saveAccount(account)
+    fs.writeFileSync(bridge.store.filePath('dispatch-queue.json'), '{broken')
+    assert.equal((await bridge.start()).running, false)
+    assert.equal(fs.readFileSync(bridge.store.filePath('dispatch-queue.json'), 'utf8'), '{broken')
+    assert.equal(f.calls.length, 0)
+  } finally {
+    await bridge.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('dispatcher: restart preserves a coalescing batch, duplicate IDs and resource pause', async () => {
+  const root = tempDir('weixin-burst-')
+  const f = dispatcherFixture(root)
+  let bridge = f.bridge(200)
+  try {
+    saveBoundAccount(bridge)
+    bridge.store.saveConfig({ dispatcher: { enabled: true, ownerUserId: 'owner' } })
+    f.msgs.push(ownerMessage('a', '问题'), ownerMessage('b', '补充'))
+    await bridge.start()
+    await waitUntil(() => bridge.store.loadSeenIds().ids.includes('b'), 1200, 'seen after enqueue')
+    await bridge.stop()
+    const path = bridge.store.filePath('dispatch-queue.json')
+    assert.equal(fs.statSync(path).mode & 0o777, 0o600)
+    const queue = JSON.parse(fs.readFileSync(path, 'utf8'))
+    assert.equal(queue.tasks.length, 1)
+    assert.equal(queue.tasks[0].question, '问题\n补充')
+    assert.equal(queue.tasks[0].status, 'queued')
+    // Simulate a crash after enqueue and before seen-ids / cursor commit.
+    bridge.store.deleteFile('seen-ids.json')
+    f.msgs.push(ownerMessage('a', '问题'))
+    f.pressure = '内存不足'
+    await new Promise(resolve => setTimeout(resolve, 220))
+    bridge = f.bridge()
+    await bridge.start()
+    await waitUntil(() => bridge.store.loadSeenIds().ids.includes('a'), 1200, 'redelivery')
+    assert.equal(f.calls.length, 0)
+    assert.equal(JSON.parse(fs.readFileSync(path, 'utf8')).pauseReason, '内存不足')
+    f.pressure = ''
+    await waitUntil(() => f.calls.length > 0, 3000, 'pressure cleared')
+    assert.equal(f.calls.length, 1)
+    assert.match(f.prompts[0], /问题\n补充/)
+    assert.equal(JSON.parse(fs.readFileSync(path, 'utf8')).tasks[0].chatId, 'chat-1')
+  } finally {
+    await bridge.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('dispatcher: timeout notifies once, late answer releases writer without duplicate delivery', async () => {
+  const root = tempDir('weixin-timeout-')
+  const f = dispatcherFixture(root)
+  let bridge = f.bridge()
+  try {
+    saveBoundAccount(bridge)
+    bridge.store.saveConfig({ dispatcher: { enabled: true, ownerUserId: 'owner', timeoutMs: 40 } })
+    f.msgs.push(ownerMessage('a', '更新记忆'), ownerMessage('b', '修改代码'))
+    await bridge.start()
+    await waitUntil(() => f.calls.length === 1, 1200, 'writer')
+    await new Promise(resolve => setTimeout(resolve, 60))
+    await bridge.stop()
+    assert.equal(f.sent.length, 1)
+    assert.match(f.sent[0], /【#1 更新记忆】\n.*超时/)
+    assert.equal(f.calls.length, 1)
+    assert.equal(bridge.getPendingRequests().length, 1)
+    const watch = JSON.parse(fs.readFileSync(bridge.store.filePath('dispatch-queue.json'), 'utf8')).tasks[0]
+    assert.equal(watch.status, 'late_watch')
+    assert.equal(watch.dirty, true)
+    bridge = f.bridge()
+    f.inbox.push(answer(1))
+    await bridge.start()
+    await waitUntil(() => f.calls.length === 2, 1200, 'late answer releases held slot')
+    assert.deepEqual(f.sent.slice(1), ['【#1 迟到回复】\n答案1'])
+    assert.ok(f.calls[1].includes('new'))
+    assert.ok(!f.calls[1].includes('chat-1'))
+  } finally {
+    await bridge.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('dispatcher: uncertain quota failure pauses sends and survives restart without replay', async () => {
+  const root = tempDir('weixin-quota-')
+  const f = dispatcherFixture(root)
+  let bridge = f.bridge()
+  try {
+    saveBoundAccount(bridge)
+    bridge.store.saveConfig({ dispatcher: { enabled: true, ownerUserId: 'owner' } })
+    f.error = '429 quota exceeded secret-body'
+    f.msgs.push(ownerMessage('a', '改代码'), ownerMessage('b', '同步到待办'))
+    await bridge.start()
+    await waitUntil(() => f.checks.length > 0, 3000, 'request checked')
+    assert.ok(!fs.readFileSync(bridge.store.filePath('errors.log'), 'utf8').includes('secret-body'))
+    const state = JSON.parse(fs.readFileSync(bridge.store.filePath('dispatch-queue.json'), 'utf8'))
+    assert.equal(state.pauseReason, '额度限制')
+    assert.ok(state.pauseUntil > Date.now())
+    assert.equal(state.tasks[0].status, 'dispatching')
+    assert.equal(f.checks[0], state.tasks[0].orcaRetryReqId)
+    await bridge.stop()
+    f.error = ''
+    bridge = f.bridge()
+    await bridge.start()
+    await bridge.stop()
+    assert.equal(f.calls.length, 1)
+    assert.equal(f.sent.length, 0)
+  } finally {
+    await bridge.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('dispatcher: pending waits across restart and completed replays only the original UUID', async () => {
+  const root = tempDir('weixin-claim-')
+  const f = dispatcherFixture(root)
+  let bridge = f.bridge()
+  try {
+    saveBoundAccount(bridge)
+    bridge.store.saveConfig({ dispatcher: { enabled: true, ownerUserId: 'owner' } })
+    f.error = 'ETIMEDOUT'
+    f.state = 'pending'
+    f.msgs.push(ownerMessage('lost', '重构代码'))
+    await bridge.start()
+    await waitUntil(() => f.checks.length > 0, 2000, 'lookup')
+    await bridge.stop()
+    assert.equal(f.calls.length, 1)
+    assert.ok(f.calls[0].includes(f.checks[0]))
+    assert.match(f.checks[0], /^[a-f0-9-]{36}$/)
+    f.error = ''
+    f.state = 'completed'
+    bridge = f.bridge()
+    await bridge.start()
+    await waitUntil(() => bridge.getPendingRequests().length === 1, 2000, 'receipt recovered')
+    assert.deepEqual(f.calls[1], f.calls[0])
+    assert.equal(f.checks[1], f.checks[0])
+    f.inbox.push(answer(1))
+    await bridge.stop()
+    assert.deepEqual(f.sent, ['【#1 重构代码】\n答案1'])
+  } finally {
+    await bridge.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('dispatcher: durably retries failed WeChat delivery without a second inbox result', async () => {
+  const root = tempDir('weixin-outbox-')
+  const f = dispatcherFixture(root)
+  let bridge = f.bridge()
+  try {
+    saveBoundAccount(bridge)
+    bridge.store.saveConfig({ dispatcher: { enabled: true, ownerUserId: 'owner' } })
+    f.msgs.push(ownerMessage('a', '/read time'))
+    await bridge.start()
+    await waitUntil(() => f.calls.length === 1, 1200, 'request')
+    f.rejectReply = true
+    f.inbox.push(answer(1))
+    await bridge.stop()
+    const file = bridge.store.filePath('dispatch-queue.json')
+    const state = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert.equal(state.tasks[0].reply, '答案1')
+    assert.ok(state.tasks[0].retryAt)
+    const intent = bridge.store.loadSendLedger()['reply:msg_req_1']
+    assert.equal(intent.status, 'intent')
+    state.tasks[0].retryAt = 0
+    bridge.store.writeJsonSecure('dispatch-queue.json', state)
+    f.inbox.length = 0
+    f.rejectReply = false
+    bridge = f.bridge()
+    await bridge.start()
+    await waitUntil(() => f.sent.length > 0, 1500, 'persisted reply')
+    await bridge.stop()
+    assert.equal(f.calls.length, 1)
+    assert.deepEqual(f.sent, ['【#1 /read time】\n答案1'])
+    assert.equal(bridge.store.loadSendLedger()['reply:msg_req_1'].client_id, intent.client_id)
+    assert.equal(bridge.getPendingRequests().length, 0)
+  } finally {
+    await bridge.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('dispatcher: pause, 10 waiting jobs, closed chat replacement and history bound', async () => {
+  const root = tempDir('weixin-bounds-')
+  const bridge = dispatcherFixture(root).bridge()
+  try {
+    const account = saveBoundAccount(bridge)
+    const store = bridge.store
+    store.saveConfig({ dispatcher: { enabled: true, ownerUserId: 'owner' } })
+    let sent = 0
+    const args: string[][] = []
+    const opts = {
+      check: () => '', log: (_event: string, err: unknown) => { throw err },
+      send: async () => {},
+      run: async (a: string[]) => {
+        if (a[1] === 'list') return JSON.stringify({ terminals: [{ handle: 'term_bridge', title: 'WeChat' }] })
+        if (a[1] === 'chats') return JSON.stringify({ chats: [{ id: 'closed', closed: true }] })
+        if (a[1] === 'inbox') return JSON.stringify({ messages: [answer(sent)] })
+        args.push(a)
+        return JSON.stringify({ messageId: 'msg_req_' + ++sent, chatId: 'closed' })
+      }
+    }
+    const d = Dispatcher.open(store, account, opts)!
+    const add = (id: number) => d.enqueue('Entry', false, {
+      msgId: String(id), createdAt: Date.now(), text: '/p 查询 ' + id,
+      quoteSummary: '', downloaded: [], failedMedia: []
+    }, 2000)
+    for (let i = 1; i <= 10; i++) add(i)
+    assert.throws(() => add(11), /队列已满/)
+    fs.writeFileSync(store.filePath('dispatcher-paused'), '')
+    await d.pump()
+    assert.match(d.summary(), /排队 10，运行 0.*手动暂停/)
+    store.deleteFile('dispatcher-paused')
+    for (let i = 1; i <= 52; i++) {
+      await d.pump()
+      assert.equal(d.tasks.filter(t => t.status === 'running').length, 1)
+      await d.tick()
+      if (i <= 42) add(10 + i)
+    }
+    assert.ok(args.every(a => a.includes('new')))
+    const recovered = Dispatcher.open(store, account, opts)!
+    assert.equal(recovered.tasks.length, 50)
+    assert.equal(recovered.tasks.at(-1)?.id, 52)
+  } finally {
+    await bridge.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('dispatcher: two active tasks keep typing until the last answer, ignore wrong bot', async () => {
+  const root = tempDir('weixin-typing-')
+  const f = dispatcherFixture(root)
+  const bridge = f.bridge()
+  try {
+    saveBoundAccount(bridge)
+    bridge.store.saveConfig({ dispatcher: { enabled: true, ownerUserId: 'owner' } })
+    f.msgs.push(ownerMessage('a', '/p 顺手同步到待办'), ownerMessage('b', '/p 独立查询'))
+    await bridge.start()
+    await waitUntil(() => f.calls.length === 2, 2200, 'parallel pair')
+    assert.ok(f.calls[0].some(a => a.startsWith('[WX-Slot-0]')))
+    assert.ok(f.calls[1].some(a => a.startsWith('[WX-Slot-1]')))
+    f.inbox.push({ ...answer(1), from_handle: 'bot:Other' }, answer(2))
+    await waitUntil(() => f.sent.length === 1, 3000, 'first reply')
+    assert.deepEqual(f.typing, [1])
+    f.inbox.push(answer(1))
+    await bridge.stop()
+    assert.deepEqual(f.typing, [1, 2])
+    assert.equal(f.sent.length, 2)
+  } finally {
+    await bridge.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('dispatcher: stuck asynchronous send does not block inbound commits, seen failure retains cursor', async () => {
+  const root = tempDir('weixin-async-')
+  let release!: () => void
+  const hung = new Promise<void>(resolve => { release = resolve })
+  let inFlight = false
+  let polls = 0
+  let syncCalls = 0
+  const mock = makeRunOrca({ prompts: [], sendSeq: { n: 0 } })!
+  const bridge = new WeixinBridgeService({
+    stateDir: root, coalesceWindowMs: 0, resourceCheck: () => '',
+    runOrca() { syncCalls++; throw new Error('no synchronous CLI') },
+    async runOrcaAsync(args) {
+      if (args[1] === 'send') {
+        inFlight = true
+        await hung
+      }
+      return mock(args)
+    },
+    async fetchFn(url, init) {
+      if (!String(url).endsWith('/getupdates')) return Response.json({ ret: 0 })
+      polls++
+      if (polls === 1) return Response.json({ msgs: [ownerMessage('a', 'first')], get_updates_buf: 'one' })
+      if (polls === 2) {
+        await waitUntil(() => inFlight, 1000, 'send started')
+        return Response.json({ msgs: [ownerMessage('b', 'second')], get_updates_buf: 'two' })
+      }
+      return hangUntilAbort(init)
+    }
+  })
+  try {
+    saveBoundAccount(bridge)
+    const store = bridge.store
+    store.saveConfig({ dispatcher: { enabled: true, ownerUserId: 'owner' } })
+    store.saveConfig({ autoStart: false })
+    const mark = store.markSeenIds.bind(store)
+    store.markSeenIds = ids => {
+      const q = JSON.parse(fs.readFileSync(store.filePath('dispatch-queue.json'), 'utf8'))
+      assert.ok(q.tasks.some((t: any) => t.items[0].msgId === ids[0]))
+      return ids.includes('b') ? { ok: false, corrupt: true, count: 1 } : mark(ids)
+    }
+    await bridge.start()
+    await waitUntil(() => fs.existsSync(store.filePath('errors.log')), 1800, 'second seen failure')
+    assert.equal(store.getSyncBuf(), 'one')
+    assert.deepEqual(store.loadSeenIds().ids, ['a'])
+    const queue = JSON.parse(fs.readFileSync(store.filePath('dispatch-queue.json'), 'utf8'))
+    assert.equal(queue.tasks.length, 2)
+    assert.equal(queue.tasks[0].status, 'dispatching')
+    assert.ok(queue.tasks[0].orcaRetryReqId)
+    assert.equal(syncCalls, 0)
+  } finally {
+    release()
+    await bridge.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('dispatcher: rollback while watching a late read routes new questions to Home', async () => {
+  const root = tempDir('weixin-late-read-')
+  const f = dispatcherFixture(root)
+  let bridge = f.bridge()
+  try {
+    saveBoundAccount(bridge)
+    bridge.store.saveConfig({ dispatcher: { enabled: true, ownerUserId: 'owner', timeoutMs: 50 } })
+    f.msgs.push(ownerMessage('read', '/p 当前天气'))
+    await bridge.start()
+    await waitUntil(() => f.calls.length === 1, 1500, 'read dispatched')
+    await new Promise(resolve => setTimeout(resolve, 65))
+    await bridge.stop()
+    assert.equal(f.sent.length, 1)
+    bridge.store.saveConfig({ dispatcher: { enabled: false } })
+    f.msgs.push(ownerMessage('legacy', '主窗口'))
+    bridge = f.bridge()
+    await bridge.start()
+    await waitUntil(() => f.calls.length === 2, 1800, 'old Home routing')
+    assert.ok(!f.calls[1].includes('--chat'))
+    f.inbox.push(answer(1), answer(2))
+    await bridge.stop()
+    assert.deepEqual(f.sent.slice(1), ['【#1 迟到回复】\n答案1', '答案2'])
+  } finally {
+    await bridge.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('dispatcher: expiring a 24h watch drops old mail and never routes the replacement to a dirty chat', async () => {
+  const root = tempDir('weixin-expired-watch-')
+  const f = dispatcherFixture(root)
+  let bridge = f.bridge()
+  try {
+    saveBoundAccount(bridge)
+    const store = bridge.store
+    store.saveConfig({ dispatcher: { enabled: true, ownerUserId: 'owner' } })
+    f.msgs.push(ownerMessage('a', '/p 独立问题'))
+    await bridge.start()
+    await waitUntil(() => bridge.getPendingRequests().length === 1, 2000, 'first request')
+    await bridge.stop()
+    const queue = JSON.parse(fs.readFileSync(store.filePath('dispatch-queue.json'), 'utf8'))
+    queue.tasks[0].deadline = Date.now() - 86_400_001
+    store.writeJsonSecure('dispatch-queue.json', queue)
+    f.msgs.push(ownerMessage('b', '只读 新问题'))
+    f.inbox.push(answer(1))
+    bridge = f.bridge()
+    await bridge.start()
+    await waitUntil(() => f.calls.length === 2, 2200, 'replacement')
+    assert.ok(f.calls[1].includes('new'))
+    assert.ok(!f.calls[1].includes('chat-1'))
+    f.inbox.push(answer(2))
+    await bridge.stop()
+    assert.deepEqual(f.sent, ['【#2 只读 新问题】\n答案2'])
+    assert.equal(bridge.getPendingRequests().length, 0)
+  } finally {
+    await bridge.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })

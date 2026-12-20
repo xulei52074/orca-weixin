@@ -15,6 +15,7 @@ export interface AccountRecord {
 
 export interface PersistedBridgeConfig extends BridgeConfigView {
   terminalHandle?: string
+  dispatcher?: { enabled: boolean; ownerUserId?: string; timeoutMs?: number; releaseTaskId?: number }
   /** Quiet window (ms) used to merge a burst of owner messages. */
   coalesceWindowMs?: number
   /** How long poll failures must persist before alerting the owner. */
@@ -210,7 +211,8 @@ export class StateStore {
     this.deleteFile('context-tokens.json')
     this.deleteFile('typing-tickets.json')
     this.deleteFile('typing-active.json')
-    this.deleteFile('pending-reqs.json')
+    this.clearPendingReqs()
+    withFileLockSync(this.filePath('dispatch-queue.lock'), () => this.deleteFile('dispatch-queue.json'))
     this.deleteFile('alert-state.json')
   }
 
@@ -235,11 +237,17 @@ export class StateStore {
       autoStart: Boolean(raw.autoStart),
       coalesceWindowMs,
       pollFailureAlertMs,
+      ...(raw.dispatcher !== undefined ? { dispatcher: raw.dispatcher } : {}),
       ...(raw.terminalHandle ? { terminalHandle: raw.terminalHandle } : {})
     }
   }
 
   saveConfig(patch: Partial<PersistedBridgeConfig>): PersistedBridgeConfig {
+    // A settings refresh must not silently replace unreadable local dispatcher policy.
+    const current = this.readJsonStrict('config.json')
+    if (current.exists && (!current.ok || !current.value || typeof current.value !== 'object' || Array.isArray(current.value))) {
+      throw new StateFileCorruptError('config.json', 'invalid config.json')
+    }
     const next: PersistedBridgeConfig = {
       ...this.getConfig(),
       ...patch
@@ -281,14 +289,16 @@ export class StateStore {
   }
 
   markDeliveredReq(reqId: string): void {
-    const delivered = this.getDeliveredReqs()
-    delivered[reqId] = Date.now()
-    const cutoff = Date.now() - REQ_TTL_MS
-    for (const k of Object.keys(delivered)) {
-      if (delivered[k] < cutoff) delete delivered[k]
-    }
-    this.writeJsonSecure('delivered-reqs.json', delivered)
-    this.removePendingReq(reqId)
+    withFileLockSync(this.filePath('reply-state.lock'), () => {
+      const delivered = this.getDeliveredReqs()
+      delivered[reqId] = Date.now()
+      const cutoff = Date.now() - REQ_TTL_MS
+      for (const k of Object.keys(delivered)) {
+        if (delivered[k] < cutoff) delete delivered[k]
+      }
+      this.writeJsonSecure('delivered-reqs.json', delivered)
+      this.deletePending(reqId)
+    })
   }
 
   getPendingReqs(): Record<string, PendingReqMeta> {
@@ -313,13 +323,19 @@ export class StateStore {
 
   setPendingReq(reqId: string, meta: PendingReqMeta): void {
     if (!reqId) return
-    const pending = this.getPendingReqs()
-    pending[reqId] = meta
-    this.writeJsonSecure('pending-reqs.json', pending)
+    withFileLockSync(this.filePath('reply-state.lock'), () => {
+      if (this.getDeliveredReqs()[reqId]) return
+      const pending = this.getPendingReqs()
+      pending[reqId] = meta
+      this.writeJsonSecure('pending-reqs.json', pending)
+    })
   }
 
   removePendingReq(reqId: string): void {
-    if (!reqId) return
+    if (reqId) withFileLockSync(this.filePath('reply-state.lock'), () => this.deletePending(reqId))
+  }
+
+  private deletePending(reqId: string): void {
     const raw = this.readJson<Record<string, PendingReqMeta>>('pending-reqs.json', {})
     if (!raw || !(reqId in raw)) return
     delete raw[reqId]
@@ -327,7 +343,7 @@ export class StateStore {
   }
 
   clearPendingReqs(): void {
-    this.deleteFile('pending-reqs.json')
+    withFileLockSync(this.filePath('reply-state.lock'), () => this.deleteFile('pending-reqs.json'))
   }
 
   getActivity(limit = 20): ActivityEntry[] {
@@ -457,6 +473,9 @@ export class StateStore {
     try {
       this.ensureDirs()
       const fp = this.filePath('send-audit.jsonl')
+      if (entry.error && !/^SEND_TEXT_(EMPTY|LOOKS_LIKE_FLAG)$/.test(entry.error)) {
+        entry = { ...entry, error: 'send_failed' }
+      }
       fs.appendFileSync(fp, `${JSON.stringify(entry)}\n`, { encoding: 'utf-8', mode: 0o600 })
       try {
         fs.chmodSync(fp, 0o600)
