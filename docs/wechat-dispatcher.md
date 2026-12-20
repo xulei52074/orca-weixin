@@ -41,12 +41,12 @@
 
 ## 真实隔离联调
 
-**以下七项全部未跑。** 现有 Phase 0 和自动化测试使用模拟 Orca，CLI 回信测试只访问本机 HTTP 测试服务。老许复核后单独安排隔离 Bot 和真实 Runtime，记录版本、脱敏证据、时间和资源消耗。全部通过前禁止上线。
+**2026-12-20 实测 5 项通过，2 项部分验证。** 详见[隔离联调报告](verification/wechat-20261220.md)和[脱敏记录](verification/wechat-20261220.jsonl)。第 4、7 项需解锁 Mac 和独立测试 Bot 补验。全部通过前禁止上线。
 
-- [ ] 1. 核对真实 `--chat new --type question --json` 回执的 messageId、chatId 路径，缺失时验证标题反查。
-- [ ] 2. 在同一隔离 dsh Bot 发两个约 15 秒的独立只读问题，记录起止时间、重叠区间、会话数、CPU、磁盘、通知和额度错误。
-- [ ] 3. 逆序回复，确认 `inbox --terminal <senderHandle> --json --full` 同时收齐两条 botAnswer，核对 from 和请求键。
+- [x] 1. 核对真实 `--chat new --type question --json` 回执的 messageId、chatId 路径，缺失时验证标题反查。
+- [x] 2. 在同一 dsh Bot 的隔离子窗口发两个约 15 秒的独立只读问题，记录起止时间、重叠区间、会话数、CPU、磁盘、通知和额度错误。
+- [x] 3. 逆序回复，确认 `inbox --terminal <senderHandle> --json --full` 同时收齐两条 botAnswer，核对 from 和请求键。
 - [ ] 4. 关闭测试槽的 chat 后重发，确认新建且不复用 closed 或 dirty ID。
-- [ ] 5. 模拟投递后 CLI 响应丢失，验证 UUID 首发、request-show 状态与 completed 重放只产生一次模型执行。
-- [ ] 6. 在一个 running 和一个 queued 时重启隔离 Worker，核实恢复、CLI --req 与 inbox 交叉、拆片和去重。
+- [x] 5. 模拟投递后 CLI 响应丢失，验证 UUID 首发、request-show 状态与 completed 重放只产生一次模型执行。
+- [x] 6. 在一个 running 和一个 queued 时重启隔离 Worker，核实恢复、CLI --req 与 inbox 交叉、拆片和去重。
 - [ ] 7. 排空后关闭开关，验证单通道、原前缀、无残留锁或脏队列干扰。真实微信和线上替换另行授权。

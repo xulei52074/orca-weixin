@@ -1,0 +1,89 @@
+{"event":"runtime","version":"1.4.315","state":"ready","initialOpen":41,"sender":"isolated-terminal","stagingMode":"0o700"}
+{"phase":"fenced","event":"resources","at":"2026-12-20T06:36:00.162Z","load":48.33251953125,"cpuCount":10,"diskFree":132126003200,"appCpuAndRssKB":"2.5 722736"}
+{"phase":"fenced","event":"start","at":"2026-12-20T06:36:00.167Z","tag":"slow","retryShort":"8b06d318"}
+{"phase":"fenced","event":"receipt","at":"2026-12-20T06:36:00.292Z","tag":"slow","resultKeys":[],"messageId":null,"error":"consumer_fenced"}
+{"phase":"fenced","event":"start","at":"2026-12-20T06:36:00.331Z","tag":"fast"}
+{"phase":"fenced","event":"receipt","at":"2026-12-20T06:36:00.441Z","tag":"fast","resultKeys":[],"messageId":null,"error":"consumer_fenced"}
+{"phase":"pair","event":"resources","at":"2026-12-20T06:36:25.061Z","load":39.982421875,"cpuCount":10,"diskFree":132134752256,"appCpuAndRssKB":"3.6 737888"}
+{"phase":"pair","event":"start","at":"2026-12-20T06:36:25.062Z","tag":"slow","retryShort":"6985bcd9"}
+{"phase":"pair","event":"start","at":"2026-12-20T06:36:25.225Z","tag":"fast"}
+{"phase":"pair","event":"receipt","at":"2026-12-20T06:36:25.430Z","tag":"slow","resultKeys":["messageId","next"],"messageId":"msg_0b2b24ee1a83"}
+{"phase":"pair","event":"receipt","at":"2026-12-20T06:36:25.567Z","tag":"fast","resultKeys":["messageId","next"],"messageId":"msg_4d13113dfc3c"}
+{"phase":"pair","event":"request-show","at":"2026-12-20T06:36:25.775Z","state":"completed","method":"orchestration.send","requestShort":"6985bcd9"}
+{"phase":"pair","event":"keyed-replay","at":"2026-12-20T06:36:25.988Z","resultKeys":["messageId","next"],"messageId":"msg_0b2b24ee1a83"}
+{"phase":"pair","event":"resources","at":"2026-12-20T06:36:25.992Z","load":39.982421875,"cpuCount":10,"diskFree":132134834176,"appCpuAndRssKB":"13.5 743616"}
+{"phase":"pair","event":"chats","at":"2026-12-20T06:36:26.250Z","open":43}
+{"phase":"pair","event":"resources","at":"2026-12-20T06:36:35.076Z","load":47.81591796875,"cpuCount":10,"diskFree":132133470208,"appCpuAndRssKB":"0.1 742144"}
+{"phase":"pair","event":"resources","at":"2026-12-20T06:36:46.258Z","load":50.7841796875,"cpuCount":10,"diskFree":132130267136,"appCpuAndRssKB":"0.5 754080"}
+{"phase":"pair","event":"resources","at":"2026-12-20T06:36:57.542Z","load":49.29541015625,"cpuCount":10,"diskFree":132119400448,"appCpuAndRssKB":"0.1 751088"}
+{"phase":"pair","event":"resources","at":"2026-12-20T06:37:17.774Z","load":47.55126953125,"cpuCount":10,"diskFree":132118155264,"appCpuAndRssKB":"0.9 741600"}
+{"phase":"pair","event":"resources","at":"2026-12-20T06:37:40.198Z","load":43.67236328125,"cpuCount":10,"diskFree":132115750912,"appCpuAndRssKB":"0.0 734896"}
+{"phase":"repeat","event":"resources","at":"2026-12-20T06:38:19.444Z","load":38.0146484375,"cpuCount":10,"diskFree":132104130560,"appCpuAndRssKB":"3.4 727504"}
+{"phase":"repeat","event":"start","at":"2026-12-20T06:38:19.445Z","tag":"long2","retryShort":"5ec7645b"}
+{"phase":"repeat","event":"receipt","at":"2026-12-20T06:38:19.801Z","tag":"long2","resultKeys":["messageId","next"],"messageId":"msg_92273270cc41"}
+{"phase":"repeat","event":"start","at":"2026-12-20T06:38:29.447Z","tag":"short2"}
+{"phase":"repeat","event":"receipt","at":"2026-12-20T06:38:29.640Z","tag":"short2","resultKeys":["messageId","next"],"messageId":"msg_46c27aec7315"}
+{"phase":"repeat","event":"request-show","at":"2026-12-20T06:38:29.859Z","state":"completed","method":"orchestration.send","requestShort":"5ec7645b"}
+{"phase":"repeat","event":"keyed-replay","at":"2026-12-20T06:38:30.023Z","resultKeys":["messageId","next"],"messageId":"msg_92273270cc41"}
+{"phase":"repeat","event":"resources","at":"2026-12-20T06:38:30.028Z","load":37.81982421875,"cpuCount":10,"diskFree":132116566016,"appCpuAndRssKB":"19.9 739376"}
+{"phase":"repeat","event":"chats","at":"2026-12-20T06:38:30.237Z","open":44}
+{"phase":"repeat","event":"resources","at":"2026-12-20T06:38:39.002Z","load":36.4345703125,"cpuCount":10,"diskFree":132117377024,"appCpuAndRssKB":"1.8 749904"}
+{"phase":"repeat","event":"resources","at":"2026-12-20T06:38:50.195Z","load":36.0146484375,"cpuCount":10,"diskFree":132117315584,"appCpuAndRssKB":"1.6 749072"}
+{"phase":"repeat","event":"resources","at":"2026-12-20T06:38:59.505Z","load":32.7353515625,"cpuCount":10,"diskFree":132116058112,"appCpuAndRssKB":"0.1 748544"}
+{"phase":"warm","event":"resources","at":"2026-12-20T06:43:24.832Z","load":29.06201171875,"cpuCount":10,"diskFree":132100218880,"appCpuAndRssKB":"1.0 584656"}
+{"phase":"warm","event":"start","at":"2026-12-20T06:43:25.048Z","tag":"warm17","retryShort":"91c47f4f"}
+{"phase":"warm","event":"start","at":"2026-12-20T06:43:25.049Z","tag":"warm13"}
+{"phase":"warm","event":"receipt","at":"2026-12-20T06:43:25.229Z","tag":"warm13","resultKeys":["messageId","next"],"messageId":"msg_c446fbd1fa02"}
+{"phase":"warm","event":"receipt","at":"2026-12-20T06:43:25.230Z","tag":"warm17","resultKeys":["messageId","next"],"messageId":"msg_823f275929d1"}
+{"phase":"warm","event":"request-show","at":"2026-12-20T06:43:25.421Z","state":"completed","method":"orchestration.send","requestShort":"91c47f4f"}
+{"phase":"warm","event":"resources","at":"2026-12-20T06:43:25.425Z","load":29.06201171875,"cpuCount":10,"diskFree":132099821568,"appCpuAndRssKB":"24.0 589952"}
+{"phase":"warm","event":"chats","at":"2026-12-20T06:43:25.618Z","open":46}
+{"phase":"warm","event":"resources","at":"2026-12-20T06:43:34.414Z","load":29.2470703125,"cpuCount":10,"diskFree":132098875392,"appCpuAndRssKB":"2.1 595952"}
+{"phase":"warm","event":"resources","at":"2026-12-20T06:43:45.692Z","load":27.73193359375,"cpuCount":10,"diskFree":132102221824,"appCpuAndRssKB":"0.1 599712"}
+{"phase":"warm","event":"resources","at":"2026-12-20T06:43:46.165Z","load":27.73193359375,"cpuCount":10,"diskFree":132102168576,"appCpuAndRssKB":"1.6 600272"}
+{"event":"terminal-inbox","at":"2026-12-20T06:43:43Z","id":"msg_0b459d1d1fc4","from":"orca_session_id:6a57805a-df96-42ad-99da-9b77f1b2918b","thread":"msg_823f275929d1","requestId":"msg_823f275929d1","bot":"老许","answer":"WXTEST-warm17 1797749005 1797749022"}
+{"event":"terminal-inbox","at":"2026-12-20T06:43:40Z","id":"msg_4665d7c462c6","from":"orca_session_id:22f6c7da-03ff-4fc6-9377-c2d4eacf22a0","thread":"msg_c446fbd1fa02","requestId":"msg_c446fbd1fa02","bot":"老许","answer":"WXTEST-warm13 1797749006 1797749019"}
+{"event":"terminal-inbox","at":"2026-12-20T06:42:50Z","id":"msg_f5fcc52414ef","from":"orca_session_id:22f6c7da-03ff-4fc6-9377-c2d4eacf22a0","thread":"msg_9ee3c07a5b93","requestId":"msg_9ee3c07a5b93","bot":"老许","answer":"WXOK-T4"}
+{"event":"terminal-inbox","at":"2026-12-20T06:42:47Z","id":"msg_0bd576e53b53","from":"orca_session_id:d5f917db-c4c6-42d4-aede-cb7bb96e6837","thread":"msg_251263d816c4","requestId":"msg_251263d816c4","bot":"老许","answer":"WXOK-T3"}
+{"event":"terminal-inbox","at":"2026-12-20T06:42:10Z","id":"msg_e2fe34a4a806","from":"orca_session_id:f3dc2c3e-eb4e-411d-ae67-8e0ec489d0c4","thread":"msg_b72c4ff4b55c","requestId":"msg_b72c4ff4b55c","bot":"老许","answer":"WXOK-T2"}
+{"event":"terminal-inbox","at":"2026-12-20T06:42:07Z","id":"msg_3521e2dbf838","from":"orca_session_id:f3dc2c3e-eb4e-411d-ae67-8e0ec489d0c4","thread":"msg_bc276d7f1122","requestId":"msg_bc276d7f1122","bot":"老许","answer":"WXOK-T1"}
+{"event":"terminal-inbox","at":"2026-12-20T06:38:57Z","id":"msg_db47f752aa51","from":"orca_session_id:6a57805a-df96-42ad-99da-9b77f1b2918b","thread":"msg_92273270cc41","requestId":"msg_92273270cc41","bot":"老许","answer":"WXTEST-long2 1797748718 1797748736"}
+{"event":"terminal-inbox","at":"2026-12-20T06:38:44Z","id":"msg_7db0be155852","from":"orca_session_id:22f6c7da-03ff-4fc6-9377-c2d4eacf22a0","thread":"msg_46c27aec7315","requestId":"msg_46c27aec7315","bot":"老许","answer":"WXTEST-short2 1797748710 1797748723"}
+{"event":"terminal-inbox","at":"2026-12-20T06:37:02Z","id":"msg_f0136aa5e76d","from":"orca_session_id:22f6c7da-03ff-4fc6-9377-c2d4eacf22a0","thread":"msg_0b2b24ee1a83","requestId":"msg_0b2b24ee1a83","bot":"老许","answer":"WXTEST-slow 1797748601 1797748620"}
+{"event":"terminal-inbox","at":"2026-12-20T06:36:35Z","id":"msg_fbd90a54f538","from":"orca_session_id:f6d45e9d-15d3-47fe-89a4-e9c0a21d0f96","thread":null,"answer":"spec-workflow not connected"}
+{"at":"2026-12-20T06:41:40.060Z","mode":"first","pid":60134,"event":"start","baseUrl":"http://127.0.0.1:<ephemeral>","pressure":"","load":18.27392578125,"diskFree":132106678272}
+{"at":"2026-12-20T06:41:41.971Z","mode":"first","pid":60134,"event":"send","id":"T1","uuid":"19f2bf2a…","chatArg":"new","messageId":"msg_bc276d7f1122","keys":["messageId","next"]}
+{"at":"2026-12-20T06:41:41.972Z","mode":"first","pid":60134,"event":"drop-response","uuid":"19f2bf2a…"}
+{"at":"2026-12-20T06:41:42.170Z","mode":"first","pid":60134,"event":"request-show","id":"19f2bf2a…","state":"completed","receipt":"msg_bc276d7f1122","target":"orca_session_id:f3dc2c3e-eb4e-411d-ae67-8e0ec489d0c4"}
+{"at":"2026-12-20T06:41:42.357Z","mode":"first","pid":60134,"event":"send","id":"T1","uuid":"19f2bf2a…","chatArg":"new","messageId":"msg_bc276d7f1122","keys":["messageId","next"]}
+{"at":"2026-12-20T06:41:42.766Z","mode":"first","pid":60134,"event":"snapshot","tasks":[{"id":1,"status":"running","chatId":"f3dc2c3e-eb4e-411d-ae67-8e0ec489d0c4","requestId":"msg_bc276d7f1122","delivered":false},{"id":2,"status":"queued","delivered":false}],"pending":["msg_bc276d7f1122"],"locks":[],"seen":["T1","T2"]}
+{"at":"2026-12-20T06:41:42.968Z","mode":"first","pid":60134,"event":"snapshot","tasks":[{"id":1,"status":"running","chatId":"f3dc2c3e-eb4e-411d-ae67-8e0ec489d0c4","requestId":"msg_bc276d7f1122","delivered":false},{"id":2,"status":"queued","delivered":false}],"pending":["msg_bc276d7f1122"],"locks":[],"seen":["T1","T2"]}
+{"at":"2026-12-20T06:41:43.101Z","mode":"restart","pid":60408,"event":"start","baseUrl":"http://127.0.0.1:<ephemeral>","pressure":"","load":18.27392578125,"diskFree":132104183808}
+{"at":"2026-12-20T06:42:09.133Z","mode":"restart","pid":60408,"event":"loopback","length":15,"text":"【#1 T1】\nWXOK-T1","clientHash":"a66e442c5c"}
+{"at":"2026-12-20T06:42:09.712Z","mode":"restart","pid":60408,"event":"send","id":"T2","uuid":"e5ed3df9…","chatArg":"f3dc2c3e-eb4e-411d-ae67-8e0ec489d0c4","messageId":"msg_b72c4ff4b55c","keys":["messageId","next"]}
+{"at":"2026-12-20T06:42:09.767Z","mode":"restart","pid":60408,"event":"loopback","length":3600,"text":"【#2 T2】\nZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ","clientHash":"332ef7ba70"}
+{"at":"2026-12-20T06:42:09.774Z","mode":"restart","pid":60408,"event":"loopback","length":8,"text":"ZZZZZZZZ","clientHash":"6cbbe8df94"}
+{"at":"2026-12-20T06:42:09.780Z","mode":"restart","pid":60408,"event":"cli-fallback","n":0,"stdout":"OK sent to stage-owner (text=true, files=0)"}
+{"at":"2026-12-20T06:42:09.812Z","mode":"restart","pid":60408,"event":"cli-fallback","n":1,"stdout":"SEND_ALREADY_SENT"}
+{"at":"2026-12-20T06:42:10.990Z","mode":"restart","pid":60408,"event":"cross-checked","thread":"msg_b72c4ff4b55c","ledger":["reply:msg_bc276d7f1122","reply:msg_b72c4ff4b55c-1","reply:msg_b72c4ff4b55c-2"]}
+{"at":"2026-12-20T06:42:10.995Z","mode":"restart","pid":60408,"event":"snapshot","tasks":[{"id":1,"status":"answered","chatId":"f3dc2c3e-eb4e-411d-ae67-8e0ec489d0c4","requestId":"msg_bc276d7f1122","delivered":true},{"id":2,"status":"answered","chatId":"f3dc2c3e-eb4e-411d-ae67-8e0ec489d0c4","requestId":"msg_b72c4ff4b55c","delivered":true}],"pending":[],"locks":[],"seen":["T1","T2"]}
+{"at":"2026-12-20T06:42:29.122Z","mode":"rebuild","pid":63017,"event":"start","baseUrl":"http://127.0.0.1:<ephemeral>","pressure":"系统负载过高","load":21.33935546875,"diskFree":132111728640}
+{"at":"2026-12-20T06:42:29.946Z","mode":"rebuild","pid":63017,"event":"simulateClosed","id":"f3dc2c3e-eb4e-411d-ae67-8e0ec489d0c4"}
+{"at":"2026-12-20T06:42:30.306Z","mode":"rebuild","pid":63017,"event":"send","id":"T3","uuid":"f520c7e5…","chatArg":"new","messageId":"msg_251263d816c4","keys":["messageId","next"]}
+{"at":"2026-12-20T06:42:30.548Z","mode":"rebuild","pid":63017,"event":"simulateClosed","id":"f3dc2c3e-eb4e-411d-ae67-8e0ec489d0c4"}
+{"at":"2026-12-20T06:42:48.025Z","mode":"rebuild","pid":63017,"event":"loopback","length":15,"text":"【#3 T3】\nWXOK-T3","clientHash":"1e5839abc9"}
+{"at":"2026-12-20T06:42:48.058Z","mode":"rebuild","pid":63017,"event":"snapshot","tasks":[{"id":1,"status":"answered","chatId":"f3dc2c3e-eb4e-411d-ae67-8e0ec489d0c4","requestId":"msg_bc276d7f1122","delivered":true},{"id":2,"status":"answered","chatId":"f3dc2c3e-eb4e-411d-ae67-8e0ec489d0c4","requestId":"msg_b72c4ff4b55c","delivered":true},{"id":3,"status":"answered","chatId":"d5f917db-c4c6-42d4-aede-cb7bb96e6837","requestId":"msg_251263d816c4","delivered":true}],"pending":[],"locks":[],"seen":["T1","T2","T3"]}
+{"at":"2026-12-20T06:42:48.208Z","mode":"legacy","pid":64613,"event":"start","baseUrl":"http://127.0.0.1:<ephemeral>","pressure":"","load":19.60791015625,"diskFree":132105146368}
+{"at":"2026-12-20T06:42:48.891Z","mode":"legacy","pid":64613,"event":"legacy-route-captured","to":"bot:老许","type":"question","hasChat":false,"safeRedirect":"22f6c7da-03ff-4fc6-9377-c2d4eacf22a0"}
+{"at":"2026-12-20T06:42:49.245Z","mode":"legacy","pid":64613,"event":"legacy-redirected","messageId":"msg_9ee3c07a5b93"}
+{"at":"2026-12-20T06:42:50.399Z","mode":"legacy","pid":64613,"event":"loopback","length":7,"text":"WXOK-T4","clientHash":"05953468a5"}
+{"at":"2026-12-20T06:42:50.514Z","mode":"legacy","pid":64613,"event":"snapshot","tasks":[{"id":1,"status":"answered","chatId":"f3dc2c3e-eb4e-411d-ae67-8e0ec489d0c4","requestId":"msg_bc276d7f1122","delivered":true},{"id":2,"status":"answered","chatId":"f3dc2c3e-eb4e-411d-ae67-8e0ec489d0c4","requestId":"msg_b72c4ff4b55c","delivered":true},{"id":3,"status":"answered","chatId":"d5f917db-c4c6-42d4-aede-cb7bb96e6837","requestId":"msg_251263d816c4","delivered":true}],"pending":[],"locks":[],"seen":["T1","T2","T3","T4"]}
+{"event":"test-chat","chatId":"6a57805a-df96-42ad-99da-9b77f1b2918b","title":"your owner's agent: [WX-TEST-No8c5et0] long2","closed":false,"model":["deepseek-official","deepseek-flash"],"turns":[{"start":"2026-12-20T06:38:37.763Z","end":"2026-12-20T06:38:57.888Z"},{"start":"2026-12-20T06:43:25.264Z","end":"2026-12-20T06:43:44.316Z"}],"usage":{"inputTokens":5300,"outputTokens":462,"cacheReadTokens":435072,"cacheWriteTokens":0,"totalTokens":440834}}
+{"event":"test-chat","chatId":"22f6c7da-03ff-4fc6-9377-c2d4eacf22a0","title":"your owner's agent: [WX-TEST-No8c5et0] slow","closed":false,"model":["deepseek-official","deepseek-flash"],"turns":[{"start":"2026-12-20T06:36:40.641Z","end":"2026-12-20T06:37:02.924Z"},{"start":"2026-12-20T06:38:29.754Z","end":"2026-12-20T06:38:44.550Z"},{"start":"2026-12-20T06:42:49.263Z","end":"2026-12-20T06:42:50.651Z"},{"start":"2026-12-20T06:43:25.263Z","end":"2026-12-20T06:43:40.778Z"}],"usage":{"inputTokens":6819,"outputTokens":973,"cacheReadTokens":809728,"cacheWriteTokens":0,"totalTokens":817520}}
+{"event":"test-chat","chatId":"d5f917db-c4c6-42d4-aede-cb7bb96e6837","title":"your owner's agent: [WX-TEST-No8c5et0]: [WX-Slot-0] f520c7e5","closed":false,"model":["deepseek-official","deepseek-flash"],"turns":[{"start":"2026-12-20T06:42:45.351Z","end":"2026-12-20T06:42:47.942Z"}],"usage":{"inputTokens":4099,"outputTokens":337,"cacheReadTokens":141952,"cacheWriteTokens":0,"totalTokens":146388}}
+{"event":"test-chat","chatId":"f3dc2c3e-eb4e-411d-ae67-8e0ec489d0c4","title":"your owner's agent: [WX-TEST-No8c5et0]: [WX-Slot-0] 19f2bf2a","closed":false,"model":["deepseek-official","deepseek-flash"],"turns":[{"start":"2026-12-20T06:41:56.940Z","end":"2026-12-20T06:42:07.782Z"},{"start":"2026-12-20T06:42:09.731Z","end":"2026-12-20T06:42:11.688Z"}],"usage":{"inputTokens":5015,"outputTokens":570,"cacheReadTokens":362240,"cacheWriteTokens":0,"totalTokens":367825}}
+{"event":"test-chat","chatId":"f6d45e9d-15d3-47fe-89a4-e9c0a21d0f96","title":"your owner's agent: [WX-TEST-No8c5et0] fast","closed":false,"model":["deepseek-official","deepseek-flash"],"turns":[],"usage":{}}
+{"event":"usage-total","inputTokens":21233,"outputTokens":2342,"cacheReadTokens":1748992,"cacheWriteTokens":0,"totalTokens":1772567}
+{"event":"close-blocked","cli":"terminal_unsupported_for_agent_session","ui":"screen_locked"}
+{"event":"cleanup","remainingTestTerminals":0,"openTestChats":5,"listenerRunning":false,"enabled":false,"pending":0,"locks":0}
+{"event":"verification","before":"59 pass / 1 fail (chatId undefined)","after":"61 pass / 0 fail","pluginValidate":"ok","tsc":"ok"}

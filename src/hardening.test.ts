@@ -828,6 +828,7 @@ function dispatcherFixture(root: string) {
     calls, sent, prompts, inbox, msgs, chats,
     typing: [] as number[],
     error: '', pressure: '', rejectReply: false, state: 'absent', checks: [] as string[], inboxArgs: [] as string[][],
+    titlePrefix: '',
     bridge(windowMs = 0) {
       return new WeixinBridgeService({
         stateDir: root, coalesceWindowMs: windowMs,
@@ -843,7 +844,7 @@ function dispatcherFixture(root: string) {
           calls.push(args)
           if (fixture.error) throw new Error(fixture.error)
           if (args[args.indexOf('--chat') + 1] === 'new') {
-            chats.push({ title: args[args.indexOf('--subject') + 1], id: 'chat-' + (chats.length + 1) })
+            chats.push({ title: fixture.titlePrefix + args[args.indexOf('--subject') + 1], id: 'chat-' + (chats.length + 1) })
           }
           return mock!(args)
         },
@@ -868,6 +869,8 @@ function dispatcherFixture(root: string) {
 test('dispatcher: two slots, write serialization, chat reuse, restart, out-of-order delivery and rollback', async () => {
   const root = tempDir('weixin-slots-')
   const f = dispatcherFixture(root)
+  // Orca 1.4.315 returns result.messageId only and qualifies chat titles with the sender.
+  f.titlePrefix = "your owner's agent: "
   let bridge = f.bridge()
   try {
     saveBoundAccount(bridge)
@@ -884,6 +887,9 @@ test('dispatcher: two slots, write serialization, chat reuse, restart, out-of-or
     assert.match(f.prompts[1], /查询天气/)
     assert.equal(f.chats.length, 2)
     assert.ok(f.chats[0].title !== f.chats[1].title)
+    const state = JSON.parse(fs.readFileSync(bridge.store.filePath('dispatch-queue.json'), 'utf8'))
+    assert.equal(state.tasks[0].chatId, 'chat-1')
+    assert.equal(state.tasks[2].chatId, 'chat-2')
     await bridge.stop()
     bridge.store.clearPendingReqs() // crash between the queue receipt and pending projection
     bridge = f.bridge()
@@ -910,6 +916,42 @@ test('dispatcher: two slots, write serialization, chat reuse, restart, out-of-or
     f.inbox.push(answer(5))
     await bridge.stop()
     assert.equal(f.sent[4], '答案5')
+  } finally {
+    await bridge.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('dispatcher: duplicate sender-qualified slot titles cannot bind an unrelated chat', async () => {
+  const root = tempDir('weixin-ambiguous-chat-')
+  const f = dispatcherFixture(root)
+  const bridge = f.bridge()
+  try {
+    const account = saveBoundAccount(bridge)
+    bridge.store.saveConfig({ dispatcher: { enabled: true, ownerUserId: 'owner' } })
+    const subjects: string[] = []
+    const targets: string[] = []
+    const d = Dispatcher.open(bridge.store, account, {
+      check: () => '', log: (_event, error) => { throw error }, send: async () => {},
+      run: async args => {
+        if (args[1] === 'list') return JSON.stringify({ terminals: [{ handle: 'term_test', title: 'WeChat' }] })
+        if (args[1] === 'chats') return JSON.stringify({ chats: subjects.flatMap(subject => [
+          { id: 'one', title: subject }, { id: 'two', title: "your owner's agent: " + subject }
+        ]) })
+        if (args[1] === 'inbox') return JSON.stringify({ messages: [answer(1)] })
+        subjects.push(args[args.indexOf('--subject') + 1])
+        targets.push(args[args.indexOf('--chat') + 1])
+        return JSON.stringify({ result: { messageId: 'msg_req_' + subjects.length } })
+      }
+    })!
+    for (const msgId of ['first', 'next']) {
+      d.enqueue('Entry', false, { msgId, createdAt: Date.now(), text: 'test', quoteSummary: '',
+        downloaded: [], failedMedia: [] }, 0)
+      await d.pump()
+      await d.tick()
+    }
+    assert.equal(d.tasks[0].chatId, undefined)
+    assert.deepEqual(targets, ['new', 'new'])
   } finally {
     await bridge.dispose()
     fs.rmSync(root, { recursive: true, force: true })

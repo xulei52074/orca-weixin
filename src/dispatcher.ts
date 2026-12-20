@@ -104,6 +104,18 @@ function busy(task: DispatchTask): boolean {
   return task.status === 'running' || task.status === 'dispatching'
 }
 
+// Orca 1.4.315 may omit chatId and prepend "your owner's agent: " to
+// the subject. Never fall back to a different chat if a known ID closed.
+function findSlotChat(chats: Array<{ id: string; title: string }>, task: DispatchTask) {
+  if (task.dirty) return
+  if (task.chatId) return chats.find(c => c.id === task.chatId)
+  if (!task.subject) return
+  const matches = chats.filter(c =>
+    c.title === task.subject || (typeof c.title === 'string' && c.title.endsWith(': ' + task.subject))
+  )
+  return matches.length === 1 ? matches[0] : undefined
+}
+
 function prompt(task: DispatchTask): string {
   return [
     task.readOnly
@@ -284,7 +296,7 @@ export class Dispatcher {
     const sender = await this.sender()
     const chats = await this.chats(t.bot)
     const last = this.tasks.slice().reverse().find(x => x.bot === t.bot && x.slot === slot)
-    const match = last && !last.dirty ? chats.find(c => last.chatId ? c.id === last.chatId : c.title === last.subject) : undefined
+    const match = last && findSlotChat(chats, last)
     const id = randomUUID()
     this.assertBinding()
     Object.assign(t, {
@@ -331,7 +343,7 @@ export class Dispatcher {
     }
     if (!t.chatId) {
       try {
-        t.chatId = (await this.chats(t.bot)).find(c => c.title === t.subject)?.id
+        t.chatId = findSlotChat(await this.chats(t.bot), t)?.id
         if (t.chatId) this.save()
       } catch (err) {
         this.opts.log('chatLookup', err)
