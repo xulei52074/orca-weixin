@@ -41,7 +41,7 @@
 
 - [A · Home Chat 轻量路由规则与启用步骤](docs/wechat-home/README.md) 沿用原插件。老许在主会话回答短问，及时转交长任务。提供可复制的 [SKILL.md](docs/wechat-home/SKILL.md)。
 - [B · fork 调度器配置、恢复与验收](docs/wechat-dispatcher.md) 通过 `config.json` 的 `dispatcher.enabled` 选择启用。普通消息走固定主会话，独立查询可发 `/p 今天星期几？` 走只读槽。微信回信带任务号和问题摘要。两套入口请勿叠加。
-- [2026-12-20 隔离联调](docs/verification/wechat-20261220.md) 两轮合计 7 项契约通过，包括真实关闭后重建和独立 Home 回退。待老许复核，未安装、灰度或执行真实微信验收。
+- [2026-12-20 隔离联调](docs/verification/wechat-20261220.md) 两轮合计 7 项契约通过。据协调人确认，A 已启用，真机验收待补。B 默认高负载暂停已验证，正常放行和出口限流仍需复核，暂缓灰度。
 
 ### 🔌 发送方终端与回复读取（默认单通道）
 

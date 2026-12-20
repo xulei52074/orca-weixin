@@ -36,6 +36,8 @@
 | M4、M5 | 私有状态目录 0700。队列、提示临时文件及日志 0600。队列含原文、微信 ID、附件路径、槽位、期限、chatId、orcaRetryReqId、requestId 和未交付回复，历史保留最近 50 个已结束且无保护锁的任务。错误日志不记原始 argv、stderr、正文或 token，发送审计保留收件人、client_id 及结果。账号、活动记录、附件和引用缓存也含敏感信息，禁止直接外发。独立模块为 `src/dispatcher.ts`。 |
 
 - 用 **Show Bridge Status** 或 `node bin/orca-weixin.mjs stats`、`pending`、`health --offline` 查看积压、活跃、延迟和暂停原因。必要时在状态目录创建空文件 `dispatcher-paused`，暂停新派发，仍接收入队并查证、回传。移除文件恢复。不要修改运行中的队列或手工删除锁。
+- **排空判断**　`pending.count=0` 只表示没有等待 Orca 回信的请求。高负载下可能同时出现 `dispatcher.queued=2` 和 `queue: nothing pending`。排空还要检查 queued、active、late、outbox、held、暂停原因和当前处理中的入站批次。停止监听会保留排队记录，不能依靠 drain 自动完成未派发任务。
+- **限流边界**　上表 M3 的 1–64 分钟冷却针对 Orca CLI 派发错误。iLink HTTP 429 和业务错误采用另外的重试逻辑，实际回环结果与灰度前检查见[出口与灰度验收](verification/wechat-20261220.md#b-出口与灰度验收)。
 - 未决写任务超时后仍保留写保护，避免双写。迟到结果可解除；若确认原任务已结束且不会再写，可停监听，将 `dispatcher.releaseTaskId` 设为该任务的数字编号，启动核实后移除此项。不得凭超时判断可以重发。微信发送失败保留结果，复用原账本退避重试，最长间隔 5 分钟。
 - 回退前停止发新请求，核实排队、活跃、待发、迟到监听和写保护均清零。执行 **Drain & Stop**，把 `dispatcher.enabled` 改为 `false`，保持 unified，再启动监听。普通消息回到 Home，未派发的排队任务冻结到再次开启。已派发的只读任务和迟到回信继续监听，不启动新并发任务。写任务仍在执行或存在未解除写保护时拒绝回退，先恢复核实，不能用退出绑定清空队列。仅断开监听或升级会保留状态，退出绑定会清除队列。
 
