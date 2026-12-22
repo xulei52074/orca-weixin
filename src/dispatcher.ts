@@ -455,7 +455,7 @@ export class Dispatcher {
     const id = payload?.requestId || m.thread_id
     const text = String(m.body ?? '').trim()
     if (!id || id === m.id || payload?.botRequest || (!payload?.botAnswer && m.type !== 'status') ||
-        !text || text === 'NO_REPLY' || /ended its turn without/i.test(text)) return
+        !text || text === 'NO_REPLY' || /\bended its turn without\b|\bremoved your question before\b/i.test(text)) return
     const t = this.tasks.find(x => x.requestId === id)
     if (!t || t.deliveredAt || t.reply || (t.status !== 'running' && t.status !== 'late_watch')) return
     const from = payload?.botAnswer?.from || (String(m.from_handle).startsWith('bot:') ? m.from_handle.slice(4) : '')

@@ -300,6 +300,15 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
               from_handle: 'orca_session_id:s1',
               body: "Entry ended its turn without answering your question, so do it yourself or tell your owner that Entry couldn't take it.",
               payload: null
+            },
+            // Orca owner-removed-question fallback notice (must be filtered and NOT mark request delivered)
+            {
+              id: 'msg_removed_fallback',
+              type: 'status',
+              thread_id: 'msg_req_unified_1',
+              from_handle: 'orca_session_id:s1',
+              body: "Entry's owner removed your question before Entry read it, so do it yourself or tell your owner that Entry couldn't take it.",
+              payload: null
             }
           ]
           // Real botAnswer arrives alongside the fallback notices

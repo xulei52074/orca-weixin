@@ -2338,9 +2338,10 @@ export class WeixinBridgeService {
         const bodyText = String(m.body || '').trim()
 
         if (!bodyText || bodyText === 'NO_REPLY') continue
-        // Filter out Orca's synthetic fallback notices (old: "ended its turn without a reply",
-        // 1.4.300+: "ended its turn without answering your question, ...").
-        if (/\bended its turn without\b/i.test(bodyText)) continue
+        // Filter out Orca's synthetic fallback notices: old "ended its turn without a reply",
+        // 1.4.300+ "ended its turn without answering your question, ...", and the
+        // owner-removed-question notice ("<bot>'s owner removed your question before ...").
+        if (/\bended its turn without\b|\bremoved your question before\b/i.test(bodyText)) continue
         if (payloadObj?.botRequest || (msgId && msgId === reqId)) continue
 
         // Only relay answers to a question this bridge asked; inbox spans every mailbox.
