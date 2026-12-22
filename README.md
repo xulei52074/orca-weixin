@@ -31,6 +31,7 @@
   - **告警闭环**：长轮询连续失败达到阈值（默认 10 分钟，可配 `pollFailureAlertMs`）时通知一次并写入活动/错误日志，恢复后再报一次平安；`-14` 只提醒一次并持久化标记，恢复/重新扫码后自动清除。
   - **发送幂等与审计**：持久化 send intent（`send-ledger.json`，key → 稳定 `client_id`），同 key 重试复用同一 `client_id`；所有发送结果写入 `send-audit.jsonl`（成功 / 失败 / refused，绝不记录正文或 token）；主动推送在 `context_token` 失效时按腾讯语义用同一 `client_id` 无 token 兜底重试一次；CLI 与桥接共用同一套语义。
   - **引用消息本地缓存**：缓存入站消息、机器人回显与出站消息的 id → 文本/附件本地路径（30 天 / 1 万条），服务端 `ref_msg` 缺正文时自动还原引用原文。
+  - **长任务超时提醒与 `/stop`**：未回复的微信请求超过 `config.json` 的 `longTaskNoticeMs`（默认 10 分钟）时，向主人微信发一次超时提醒；回复 `/stop` 会让当前活跃会话立即停止任务并结束本轮。可在 `quoteCacheDirs` 中配置额外状态目录（如 outbox 的 `bridge-state`）以合并其 `quote-cache.json`，主动推送消息被引用时也能还原原文。
 - **独立 CLI 助手 + Agent Skill**：内置零依赖 `bin/orca-weixin.mjs` 与 `skills/orca-weixin/SKILL.md`，Orca Bot 可随时向主人微信推送图片、PDF、压缩包或进度消息。
 - **隐私与安全模型**：
   - 本地直连腾讯官方 `https://ilinkai.weixin.qq.com`，**零第三方中转服务器**

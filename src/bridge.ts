@@ -392,6 +392,7 @@ export class WeixinBridgeService {
   private dispatcher: Dispatcher | null = null
   private readonly resourceCheck?: (dir: string) => string
   private pendingReqs = new Map<string, PendingReqMeta>()
+  private lastLongTaskCheckAt = 0
   private terminals: OrcaTerminalInfo[] = []
   private terminalsAt = 0
   private terminalsLoaded = false
@@ -999,6 +1000,186 @@ export class WeixinBridgeService {
   private untrackPendingReq(reqId: string): void {
     this.pendingReqs.delete(reqId)
     this.store.removePendingReq(reqId)
+  }
+
+  private markPendingReqNoticed(reqId: string): void {
+    const meta = this.pendingReqs.get(reqId) ?? this.store.getPendingReqs()[reqId]
+    if (!meta) return
+    const updated: PendingReqMeta = { ...meta, noticeSentAt: Date.now() }
+    this.pendingReqs.set(reqId, updated)
+    this.store.setPendingReq(reqId, updated)
+  }
+
+  private isStopCommand(text: string): boolean {
+    const t = text.trim().toLowerCase()
+    return (
+      t === '/stop' ||
+      t === '/cancel' ||
+      t === '/停止' ||
+      t === '停止' ||
+      t === '取消' ||
+      t === '取消当前任务'
+    )
+  }
+
+  private async findActiveChatsForBot(botName: string): Promise<string[]> {
+    try {
+      const [chatsRaw, agentsRaw] = await Promise.all([
+        this.asyncOrca(['bot', 'chats', '--bot', botName, '--json'], { timeoutMs: 8_000 }),
+        this.asyncOrca(['agent', 'list', '--json'], { timeoutMs: 8_000 })
+      ])
+      const parsedChats = JSON.parse(chatsRaw) as {
+        result?: { chats?: Record<string, unknown>[] }
+        chats?: Record<string, unknown>[]
+      }
+      const parsedAgents = JSON.parse(agentsRaw) as {
+        result?: { agents?: Record<string, unknown>[] }
+        agents?: Record<string, unknown>[]
+      }
+      const chats = parsedChats?.result?.chats ?? parsedChats?.chats ?? []
+      const agents = parsedAgents?.result?.agents ?? parsedAgents?.agents ?? []
+      if (!Array.isArray(chats)) return []
+      const states = new Map<string, string>()
+      for (const a of Array.isArray(agents) ? agents : []) {
+        if (a && typeof a.orcaSessionId === 'string') {
+          states.set(a.orcaSessionId, String(a.state ?? ''))
+        }
+      }
+      return chats
+        .filter((c) => c && c.closed !== true && typeof c.id === 'string' && c.id.trim())
+        .filter((c) => {
+          const state = states.get(String(c.id))
+          // Only steer a chat Orca reports as unfinished; never start a fresh
+          // turn on an idle chat just because a stale request is pending.
+          return Boolean(state) && state !== 'done' && state !== 'idle' && state !== 'closed'
+        })
+        .map((c) => String(c.id))
+    } catch (err) {
+      this.writeErrorLog('botChats', err)
+      return []
+    }
+  }
+
+  private async handleStopCommand(
+    account: AccountRecord,
+    fromUserId: string,
+    msgId: string,
+    contextToken?: string
+  ): Promise<void> {
+    const batch = this.inboundBatches.get(fromUserId)
+    if (batch?.timer) clearTimeout(batch.timer)
+    this.inboundBatches.delete(fromUserId)
+
+    const pending = this.getPendingRequests()
+    if (pending.length === 0) {
+      await this.sendWeixinText(account, {
+        to: fromUserId,
+        text: '当前没有进行中的任务。',
+        contextToken,
+        key: `cmd:${msgId}:stop-idle`,
+        direction: 'reply'
+      }).catch((err) => this.log(`send /stop idle reply failed: ${String(err)}`))
+      return
+    }
+
+    const cfg = this.store.getConfig()
+    const entryBot = resolveEntryBotName(this.bots, cfg.entryBot)
+    const bots = new Set<string>()
+    for (const r of pending) {
+      if (r.botName) bots.add(r.botName)
+      if (cfg.routingMode === 'unified' && entryBot) bots.add(entryBot)
+    }
+    const steeredBots = new Set<string>()
+    const steeredChats = new Set<string>()
+    for (const botName of bots) {
+      for (const chatId of await this.findActiveChatsForBot(botName)) {
+        if (steeredChats.has(chatId)) continue
+        steeredChats.add(chatId)
+        try {
+          await this.asyncOrca(
+            [
+              'agent',
+              'send',
+              '--id',
+              `orca_session_id:${chatId}`,
+              '--text',
+              '主人通过微信要求立即停止当前任务：请停止正在执行的命令/安装/轮询，结束本轮，并简短说明当前进度和未完成项。',
+              '--now',
+              '--json'
+            ],
+            { timeoutMs: 15_000 }
+          )
+          steeredBots.add(botName)
+        } catch (err) {
+          this.writeErrorLog('stopSteer', err)
+        }
+      }
+    }
+
+    for (const req of pending) {
+      this.store.markDeliveredReq(req.requestId)
+      this.pendingReqs.delete(req.requestId)
+    }
+    const textReply =
+      steeredBots.size > 0
+        ? `⏹️ 已通知 ${[...steeredBots].join('、')} 停止当前任务并取消等待；如果它正在执行单条命令，会在该命令结束后停止。`
+        : '⏹️ 已取消本次等待，但没有找到正在运行的会话，可能任务已结束或已报错。'
+    await this.sendWeixinText(account, {
+      to: fromUserId,
+      text: textReply,
+      contextToken,
+      key: `cmd:${msgId}:stop`,
+      direction: 'reply'
+    }).catch((err) => this.log(`send /stop reply failed: ${String(err)}`))
+    this.store.appendActivity({
+      timestamp: Date.now(),
+      direction: 'outbound',
+      botName: 'Command',
+      snippet: '微信 /stop -> 已请求停止当前任务',
+      status: 'ok'
+    })
+    this.emit()
+  }
+
+  private async checkLongTaskNotices(account: AccountRecord): Promise<void> {
+    if (this.dispatcher?.enabled) return
+    const now = Date.now()
+    if (now - this.lastLongTaskCheckAt < 2_000) return
+    this.lastLongTaskCheckAt = now
+    const noticeMs = this.store.getConfig().longTaskNoticeMs ?? 0
+    if (!noticeMs || noticeMs <= 0) return
+    for (const req of this.getPendingRequests()) {
+      if (req.noticeSentAt) continue
+      if (now - req.createdAt < noticeMs) continue
+      const to = req.fromUserId || account.ownerUserId
+      if (!to) continue
+      const minutes = Math.max(1, Math.round((now - req.createdAt) / 60_000))
+      const summary = req.summary
+        ? `「${req.summary.replace(/\s+/g, ' ').slice(0, 40)}」`
+        : '你之前发的消息'
+      const text = `⏰ 提醒：${req.botName || 'Bot'} 处理${summary}已超过 ${minutes} 分钟，暂时没有结果。\n回复 /stop 可以让它立即停止当前任务并结束本轮；回复其他内容会继续排队。`
+      try {
+        await this.sendWeixinText(account, {
+          to,
+          text,
+          contextToken: this.store.getContextTokens()[to],
+          key: `longtask-notice:${req.requestId}`,
+          direction: 'reply'
+        })
+        this.markPendingReqNoticed(req.requestId)
+        this.store.appendActivity({
+          timestamp: Date.now(),
+          direction: 'system',
+          botName: 'Watchdog',
+          snippet: `长任务超时提醒：${req.summary?.slice(0, 40) || req.botName}（${minutes} 分钟）`,
+          status: 'ok'
+        })
+        this.emit()
+      } catch (err) {
+        this.writeErrorLog('longTaskNotice', err)
+        break
+      }
+    }
   }
 
   async start(): Promise<WeixinSnapshot> {
@@ -1653,7 +1834,8 @@ export class WeixinBridgeService {
           botName: targetBot,
           explicit: batch.explicit,
           fromUserId,
-          createdAt: Date.now()
+          createdAt: Date.now(),
+          summary: (effectiveText || (downloaded.length > 0 ? '微信附件消息' : '微信消息')).slice(0, 120)
         })
       }
       this.store.appendActivity({
@@ -2084,6 +2266,10 @@ export class WeixinBridgeService {
 
     await this.refreshBots()
     const cfg = this.store.getConfig()
+    if (this.isStopCommand(text)) {
+      await this.handleStopCommand(account, fromUserId, msgId, msg.context_token)
+      return
+    }
     const entryBot = resolveEntryBotName(this.bots, cfg.entryBot)
     const defaultBot = resolveDefaultBotName(this.bots, cfg.defaultBot, cfg.entryBot)
     const routeInfo = parseAgentRouting(text, this.bots, defaultBot)
@@ -2398,6 +2584,7 @@ export class WeixinBridgeService {
   private async runOrcaReplyForwarder(account: AccountRecord, signal: AbortSignal): Promise<void> {
     while (!signal.aborted && this.running) {
       await this.pollOrcaInboxOnce(account)
+      await this.checkLongTaskNotices(account).catch((err) => this.writeErrorLog('longTaskNotice', err))
       await sleep(1500, signal)
     }
   }

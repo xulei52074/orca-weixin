@@ -20,6 +20,10 @@ export interface PersistedBridgeConfig extends BridgeConfigView {
   coalesceWindowMs?: number
   /** How long poll failures must persist before alerting the owner. */
   pollFailureAlertMs?: number
+  /** How long an unanswered request may run before the bridge sends one WeChat timeout notice. */
+  longTaskNoticeMs?: number
+  /** Extra state dirs whose quote-cache.json is merged for quote restoration (e.g. outbox mirror). */
+  quoteCacheDirs?: string[]
 }
 
 export interface PendingReqMeta {
@@ -27,6 +31,8 @@ export interface PendingReqMeta {
   explicit: boolean
   fromUserId: string
   createdAt: number
+  summary?: string
+  noticeSentAt?: number
 }
 
 export interface PendingReqEntry extends PendingReqMeta {
@@ -108,6 +114,7 @@ export const SEND_LEDGER_TTL_MS = 24 * 3600_000
 export const SEND_AUDIT_CAP = 1000
 export const DEFAULT_COALESCE_WINDOW_MS = 2000
 export const DEFAULT_POLL_FAILURE_ALERT_MS = 10 * 60_000
+export const DEFAULT_LONG_TASK_NOTICE_MS = 10 * 60_000
 
 export function emptyQuoteCache(): QuoteCache {
   return { by_id: {}, by_svr: {} }
@@ -231,6 +238,17 @@ export class StateStore {
       raw.pollFailureAlertMs > 0
         ? raw.pollFailureAlertMs
         : DEFAULT_POLL_FAILURE_ALERT_MS
+    const longTaskNoticeMs =
+      typeof raw.longTaskNoticeMs === 'number' &&
+      Number.isFinite(raw.longTaskNoticeMs) &&
+      raw.longTaskNoticeMs >= 0
+        ? raw.longTaskNoticeMs
+        : DEFAULT_LONG_TASK_NOTICE_MS
+    const quoteCacheDirs = Array.isArray(raw.quoteCacheDirs)
+      ? raw.quoteCacheDirs
+          .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+          .map((p) => p.trim())
+      : []
     return {
       routingMode: raw.routingMode === 'direct' ? 'direct' : 'unified',
       entryBot: typeof raw.entryBot === 'string' ? raw.entryBot : '',
@@ -238,6 +256,8 @@ export class StateStore {
       autoStart: Boolean(raw.autoStart),
       coalesceWindowMs,
       pollFailureAlertMs,
+      longTaskNoticeMs,
+      ...(quoteCacheDirs.length > 0 ? { quoteCacheDirs } : {}),
       ...(raw.dispatcher !== undefined ? { dispatcher: raw.dispatcher } : {}),
       ...(raw.terminalHandle ? { terminalHandle: raw.terminalHandle } : {})
     }
@@ -316,7 +336,13 @@ export class StateStore {
         botName: String(meta.botName || ''),
         explicit: Boolean(meta.explicit),
         fromUserId: String(meta.fromUserId || ''),
-        createdAt: typeof meta.createdAt === 'number' ? meta.createdAt : Date.now()
+        createdAt: typeof meta.createdAt === 'number' ? meta.createdAt : Date.now(),
+        ...(typeof meta.summary === 'string' && meta.summary
+          ? { summary: meta.summary.slice(0, 200) }
+          : {}),
+        ...(typeof meta.noticeSentAt === 'number' && meta.noticeSentAt > 0
+          ? { noticeSentAt: meta.noticeSentAt }
+          : {})
       }
     }
     return active
@@ -530,7 +556,7 @@ export class StateStore {
 
   loadQuoteCache(): QuoteCacheLoadResult {
     const res = this.readJsonStrict('quote-cache.json')
-    if (!res.exists) return { cache: emptyQuoteCache(), corrupt: false }
+    if (!res.exists) return { cache: this.mergeExtraQuoteCaches(emptyQuoteCache()), corrupt: false }
     if (!res.ok) {
       return { cache: emptyQuoteCache(), corrupt: true, error: res.error }
     }
@@ -568,7 +594,62 @@ export class StateStore {
         if (typeof mid === 'string' && mid) bySvr[svr] = mid
       }
     }
-    return { cache: { by_id: byId, by_svr: bySvr }, corrupt: false }
+    return { cache: this.mergeExtraQuoteCaches({ by_id: byId, by_svr: bySvr }), corrupt: false }
+  }
+
+  /**
+   * Merge quote caches written by other state dirs (for example the outbox
+   * mirror used by sandboxed automations). Best-effort: missing or corrupt
+   * extra caches never affect the primary cache.
+   */
+  private mergeExtraQuoteCaches(cache: QuoteCache): QuoteCache {
+    let dirs: string[] = []
+    try {
+      dirs = this.getConfig().quoteCacheDirs ?? []
+    } catch {
+      dirs = []
+    }
+    if (dirs.length === 0) return cache
+    const byId: Record<string, QuoteCacheEntry> = { ...cache.by_id }
+    const bySvr: Record<string, string> = { ...cache.by_svr }
+    for (const dir of dirs) {
+      try {
+        if (path.resolve(dir) === this.dir) continue
+        const raw = JSON.parse(fs.readFileSync(path.join(dir, 'quote-cache.json'), 'utf-8')) as {
+          by_id?: unknown
+          by_svr?: unknown
+        }
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+        if (raw.by_id && typeof raw.by_id === 'object' && !Array.isArray(raw.by_id)) {
+          for (const [mid, value] of Object.entries(raw.by_id as Record<string, unknown>)) {
+            if (!mid || !value || typeof value !== 'object' || Array.isArray(value)) continue
+            const ent = value as Partial<QuoteCacheEntry>
+            const at = typeof ent.at === 'number' ? ent.at : 0
+            if (byId[mid] && (byId[mid].at ?? 0) >= at) continue
+            byId[mid] = {
+              text: typeof ent.text === 'string' ? ent.text : '',
+              kind: typeof ent.kind === 'string' ? ent.kind : 'text',
+              from: ent.from === 'bot' ? 'bot' : 'user',
+              at,
+              ...(typeof ent.media_path === 'string' && ent.media_path
+                ? { media_path: ent.media_path }
+                : {}),
+              ...(Array.isArray(ent.media_paths)
+                ? { media_paths: ent.media_paths.filter((p): p is string => typeof p === 'string') }
+                : {})
+            }
+          }
+        }
+        if (raw.by_svr && typeof raw.by_svr === 'object' && !Array.isArray(raw.by_svr)) {
+          for (const [svr, mid] of Object.entries(raw.by_svr as Record<string, unknown>)) {
+            if (typeof mid === 'string' && mid && !bySvr[svr]) bySvr[svr] = mid
+          }
+        }
+      } catch {
+        // Best-effort merge only.
+      }
+    }
+    return { by_id: byId, by_svr: bySvr }
   }
 
   /**

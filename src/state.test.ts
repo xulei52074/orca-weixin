@@ -4,6 +4,7 @@ import path from 'node:path'
 import { assert, test } from 'orca/testing'
 import {
   DEFAULT_COALESCE_WINDOW_MS,
+  DEFAULT_LONG_TASK_NOTICE_MS,
   DEFAULT_POLL_FAILURE_ALERT_MS,
   QUOTE_CACHE_CAP,
   QUOTE_CACHE_TTL_MS,
@@ -176,11 +177,61 @@ test('config defaults keep upstream fields and add new hardening defaults', () =
     assert.equal(cfg.coalesceWindowMs, DEFAULT_COALESCE_WINDOW_MS)
     assert.equal(cfg.coalesceWindowMs, 2000)
     assert.equal(cfg.pollFailureAlertMs, DEFAULT_POLL_FAILURE_ALERT_MS)
+    assert.equal(cfg.longTaskNoticeMs, DEFAULT_LONG_TASK_NOTICE_MS)
     const saved = store.saveConfig({ coalesceWindowMs: 500 })
     assert.equal(saved.coalesceWindowMs, 500)
     assert.equal(store.getConfig().coalesceWindowMs, 500)
+    const configured = store.saveConfig({
+      longTaskNoticeMs: 12345,
+      quoteCacheDirs: ['/tmp/weixin-mirror-state']
+    })
+    assert.equal(configured.longTaskNoticeMs, 12345)
+    assert.deepEqual(configured.quoteCacheDirs, ['/tmp/weixin-mirror-state'])
+    assert.equal(store.getConfig().longTaskNoticeMs, 12345)
+    assert.deepEqual(store.getConfig().quoteCacheDirs, ['/tmp/weixin-mirror-state'])
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('quote cache merges configured extra dirs so outbox mirror pushes restore quotes', () => {
+  const dir = tempDir('weixin-state-quote-extras-')
+  const mirror = tempDir('weixin-state-quote-mirror-')
+  try {
+    const store = new StateStore(dir)
+    store.saveConfig({ quoteCacheDirs: [mirror] })
+    const now = Date.now()
+    fs.writeFileSync(
+      path.join(mirror, 'quote-cache.json'),
+      JSON.stringify({
+        by_id: {
+          '7541018530064272008': {
+            text: '收到一条内部项目 Webhook 审批提醒',
+            kind: 'text',
+            from: 'bot',
+            at: now
+          }
+        },
+        by_svr: { 'svr-mirror-1': '7541018530064272008' }
+      }),
+      { mode: 0o600 }
+    )
+    const loaded = store.loadQuoteCache()
+    assert.equal(loaded.corrupt, false)
+    assert.equal(loaded.cache.by_id['7541018530064272008']?.text, '收到一条内部项目 Webhook 审批提醒')
+    assert.equal(loaded.cache.by_svr['svr-mirror-1'], '7541018530064272008')
+    assert.equal(
+      resolveQuoteRefFromCache(loaded.cache, { msgId: '7541018530064272008' })?.text,
+      '收到一条内部项目 Webhook 审批提醒'
+    )
+    // A later primary upsert also persists the merged extra entry.
+    store.upsertQuoteEntries({ primary: { text: 'primary', kind: 'text', from: 'user', at: now + 1 } })
+    const persisted = JSON.parse(fs.readFileSync(path.join(dir, 'quote-cache.json'), 'utf-8')) as QuoteCache
+    assert.equal(persisted.by_id['7541018530064272008']?.text, '收到一条内部项目 Webhook 审批提醒')
+    assert.equal(persisted.by_id.primary?.text, 'primary')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(mirror, { recursive: true, force: true })
   }
 })
 

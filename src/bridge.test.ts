@@ -789,3 +789,131 @@ test('drain() waits for loops, flushes ready replies, preserves binding/cursor/p
     }
   })
 })
+
+test('legacy unified mode sends a long-task timeout notice and honors /stop from WeChat', async () => {
+  await withUnsetTerminalHandle(async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-longtask-'))
+    const sentWeixin: Array<{ to: string; text: string }> = []
+    const agentSends: string[][] = []
+    let polls = 0
+    let stopDelivered = false
+
+    const bridge = new WeixinBridgeService({
+      stateDir: root,
+      coalesceWindowMs: 0,
+      runOrca(args) {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return JSON.stringify({ result: { bots: [{ id: 'b1', name: 'Entry', agent: 'dsh' }] } })
+        }
+        if (args[0] === 'terminal' && args[1] === 'list') {
+          return JSON.stringify({
+            result: {
+              terminals: [
+                { handle: 'term_bridge', title: 'WeChat Bridge', connected: true, orphaned: false }
+              ]
+            }
+          })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'send') {
+          return JSON.stringify({ result: { messageId: 'msg_req_long_1' } })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return JSON.stringify({ result: { messages: [] } })
+        }
+        throw new Error(`Unexpected orca call: ${args.join(' ')}`)
+      },
+      async runOrcaAsync(args) {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return JSON.stringify({ result: { bots: [{ id: 'b1', name: 'Entry', agent: 'dsh' }] } })
+        }
+        if (args[0] === 'bot' && args[1] === 'chats') {
+          return JSON.stringify({
+            result: { chats: [{ id: 'chat-home-1', title: 'Home', home: true, closed: false }] }
+          })
+        }
+        if (args[0] === 'agent' && args[1] === 'list') {
+          return JSON.stringify({
+            result: { agents: [{ orcaSessionId: 'chat-home-1', state: 'working', kind: 'chat' }] }
+          })
+        }
+        if (args[0] === 'agent' && args[1] === 'send') {
+          agentSends.push(args)
+          return JSON.stringify({ result: { status: 'accepted' } })
+        }
+        throw new Error(`Unexpected async orca call: ${args.join(' ')}`)
+      },
+      async fetchFn(url, init) {
+        if (String(url).endsWith('/getupdates')) {
+          const noticeSent = sentWeixin.some((m) => m.text.includes('已超过'))
+          const msgs = []
+          if (polls++ === 0) {
+            msgs.push({
+              message_id: 'wx-long-1',
+              from_user_id: 'owner',
+              message_type: 1,
+              context_token: 'ctx-1',
+              item_list: [{ type: 1, text_item: { text: '帮我在本机装个 docker 镜像' } }]
+            })
+          } else if (noticeSent && !stopDelivered) {
+            stopDelivered = true
+            msgs.push({
+              message_id: 'wx-stop-1',
+              from_user_id: 'owner',
+              message_type: 1,
+              context_token: 'ctx-2',
+              item_list: [{ type: 1, text_item: { text: '/stop' } }]
+            })
+          }
+          return Response.json({ msgs })
+        }
+        if (String(url).endsWith('/sendmessage')) {
+          const { msg } = JSON.parse(String(init?.body))
+          sentWeixin.push({ to: msg.to_user_id, text: msg.item_list[0].text_item.text })
+        }
+        return Response.json({ ret: 0 })
+      }
+    })
+
+    try {
+      bridge.store.saveAccount({
+        accountId: 'acc-1',
+        botToken: 'tok-1',
+        ownerUserId: 'owner',
+        baseUrl: 'https://example.invalid',
+        cdnBaseUrl: '',
+        savedAt: ''
+      })
+      bridge.store.saveConfig({
+        routingMode: 'unified',
+        entryBot: 'Entry',
+        defaultBot: 'Entry',
+        terminalHandle: 'term_bridge',
+        longTaskNoticeMs: 50
+      })
+
+      await bridge.start()
+      const deadline = Date.now() + 7000
+      while (!sentWeixin.some((m) => m.text.includes('/stop')) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      assert.ok(
+        sentWeixin.some((m) => m.text.includes('⏰ 提醒') && m.text.includes('/stop')),
+        'should send one long-task timeout notice with /stop hint'
+      )
+
+      const stopDeadline = Date.now() + 4000
+      while (!sentWeixin.some((m) => m.text.includes('已通知')) && Date.now() < stopDeadline) {
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      const stopSend = agentSends.find((a) => a[0] === 'agent' && a[1] === 'send')
+      assert.ok(stopSend, 'should steer the active chat through agent send')
+      assert.equal(stopSend[stopSend.indexOf('--id') + 1], 'orca_session_id:chat-home-1')
+      assert.ok(stopSend.includes('--now'))
+      assert.ok(sentWeixin.some((m) => m.text.includes('已通知')), 'should acknowledge /stop on WeChat')
+      assert.equal(bridge.getPendingRequests().length, 0, '/stop should clear tracked pending requests')
+    } finally {
+      await bridge.stop()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
