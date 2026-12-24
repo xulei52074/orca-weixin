@@ -2,7 +2,35 @@
 
 > 直接在 [Orca](https://orca.stably.ai) 右侧栏图形化连接 **微信 ClawBot（官方腾讯 iLink 协议 `ilinkai.weixin.qq.com`）** 到本机所有 Orca Bot —— 无需云端中转服务器，无需配置 OpenClaw 模型，零第三方运行时依赖，纯本地直连。
 
-[中文文档](#中文指南) | [English Documentation](#english-guide)
+[中文文档](#中文指南) | [English Documentation](#english-guide) | [本 fork 更新](#本-fork-更新feathardening-分支)
+
+---
+
+## 本 fork 更新（feat/hardening 分支）
+
+本仓库 fork 自 [Lukechu88/orca-weixin](https://github.com/Lukechu88/orca-weixin)。以下增强已实现并记录在 [`feat/hardening`](https://github.com/xulei52074/orca-weixin/tree/feat/hardening) 分支（基线 `38f9806`，提交 `38f9806..054155a`，对应打包 `orca-weixin-1.0.2-feat-hardening-9a1a23e.zip`）；`main` 分支保持上游基线，完整说明见 `feat/hardening` 分支的 README。
+
+### 可靠性与状态持久化
+- **入站持久去重**：`seen-ids.json`（`0600`，最多 500 条，损坏不静默覆盖），重启不重复派发。
+- **连发消息合并**：文本/图片/文件/视频按静默窗口合并（`coalesceWindowMs`，默认 2000ms，设 0 关闭）；路由指令立即生效。
+- **发送幂等与审计**：`send-ledger.json` 按 key 复用稳定 `client_id`；`send-audit.jsonl` 记录结果不记正文/token；`context_token` 失效时同 `client_id` 无 token 兜底重试一次；CLI 与桥接同语义。
+- **媒体下载容错**：指数退避 + HTTP Range 断点续传 + `Content-Range`/`Content-Length` 校验；失败附件逐一列出，不静默丢失。
+- **引用消息本地缓存**：`quote-cache.json`（30 天/1 万条），支持 `quoteCacheDirs` 合并 outbox 引用。
+- **告警闭环**：长轮询失败达到 `pollFailureAlertMs`（默认 10 分钟）提醒一次，恢复后再报平安；`-14` 登录过期持久提醒一次并清除。
+- **长任务超时与 `/stop`**：未回复超过 `longTaskNoticeMs`（默认 10 分钟）发一次提醒；微信 `/stop` 停止当前活跃会话任务并结束本轮。
+- **发送后状态 best-effort 落盘**、`--req` 幂等兜底、发送终端 `terminalHandle` 自愈。
+
+### 路由、并发与隔离
+- **可选持久化聊天调度器**（`dispatcher.enabled`，默认关闭）：固定主会话 + 只读查询 `/p 问题` 槽；回信带任务号和问题摘要；默认高负载暂停新派发。
+- **iLink 出口冷却与负载采样**：`ilink-cooldown.json` 由 dispatcher 与 CLI 共享；有界负载采样器；方案 B 默认关闭、暂缓灰度。
+- **Home Chat 轻量路由规则**：`docs/wechat-home/README.md` + `SKILL.md` 配置模板（不自动安装）；A 方案已启用，A/B 不叠加。
+- **隔离验收与修复**：`docs/verification/wechat-20261220.md/.jsonl` 记录 7 项契约、关闭会话重建、默认 Home 回退、发送方标题前缀修复、主人撤回问题提示过滤；未使用真实微信凭据/游标。
+
+### CLI、运维与升级
+- **运维 CLI**：`health`、`stats`、`preflight`、`prune-media`、`watchdog`，以及 `send --key` 幂等、`--text-file`/`--file` 附件发送。
+- **新增状态文件**（`~/.orca-weixin/`，`0700/0600`，原子写）：`seen-ids.json`、`send-ledger.json`、`send-audit.jsonl`、`quote-cache.json`、`poll-state.json`、`alert-state.json`、`ilink-cooldown.json`。
+- **同绑定原地升级与排空**：普通停止/升级保留绑定、接收游标与 `pending-reqs.json`；`Drain & Stop for Upgrade` 后自动续传。
+- **新增文档**：`docs/wechat-dispatcher.md`、`docs/wechat-home/`、`docs/verification/wechat-20261220.{md,jsonl}`；中文/English README 同步。
 
 ---
 
