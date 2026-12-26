@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
-import { isReadOnly } from './dispatcher'
+import { isReadOnly, type Queue } from './dispatcher'
+import { HomeRecovery } from './home-recovery'
 import { answer, homeMail, isRequest, payloadOf, verification, type ReliableInbox, type Request } from './reliable-inbox'
 import type { PersistedBridgeConfig } from './state'
 
@@ -38,11 +39,13 @@ const rejected = /^(quota|provider_unavailable|provider-open-failed|model_unavai
 // its linearization point for releasing a body and recording a completion.
 export class ProviderRouter {
   private readonly agents: Agent[]
+  private readonly recovery?: HomeRecovery
   private nextPoll = 0
   private nextCheck = 0
 
   constructor(private readonly inbox: ReliableInbox, private readonly policy: Policy) {
     this.agents = policy.fallbackAgents ?? []
+    if (policy.recoverHome) this.recovery = new HomeRecovery(inbox, policy)
     if (!receiptId(policy.homeSessionId) || !inbox.opts.cliPath || !path.isAbsolute(inbox.opts.cliPath) ||
         !Array.isArray(this.agents) || this.agents.length > 2 ||
         this.agents.some((a, i) => a !== (i === 0 ? 'codex' : 'antigravity')) ||
@@ -53,12 +56,16 @@ export class ProviderRouter {
     }
   }
 
+  maintain(q: Queue, now: number): void {
+    this.recovery?.tick(q, now)
+  }
+
   authorize(t: Request): void {
     t.claimMode = true
     const item = t.items[0]
     // Authorization is per inbound message, snapshotted before queueing. No
     // quoted thread, transcript, attachment or implicitly routed @bot follows it.
-    const plain = !item.downloaded.length && !item.failedMedia.length && !item.quoteSummary
+    const plain = !item.downloaded.length && !item.failedMedia.length && !item.quoteSummary && !item.hasQuote
     if (plain && isReadOnly([item])) t.scope = 'read-only'
     else if (plain && this.policy.fallbackScope === 'authorized' && /^\/授权备用\s+\S/.test(item.text.trim())) {
       t.scope = 'authorized'
@@ -73,6 +80,8 @@ export class ProviderRouter {
         !['home', 'codex', 'antigravity'].includes(t.provider) ||
         (t.status === 'dispatching' && (!t.ticketHash || t.claimedAt || !t.offeredAt ||
           !t.senderInstance || t.senderInstance !== this.inbox.incarnation)) ||
+        ((active || t.status === 'dispatching') && t.provider === 'home' &&
+          t.identity !== this.policy.homeSessionId) ||
         (active && (!t.claimedAt || t.ticketHash || !t.identity || (t.provider !== 'home' && !t.dispatchId))) ||
         (t.status === 'received' && (t.claimedAt || t.ticketHash))) {
       throw new Error('领取记录异常，拒绝自动重投')
@@ -114,6 +123,15 @@ export class ProviderRouter {
       if (!row || row.requestId !== t.requestId || row.attempt !== t.attempt || row.provider !== t.provider || row.claimedAt ||
           q.tasks.some(x => ['dispatching', 'started', 'fallback_started', 'verify'].includes(x.status))) return false
       const cfg = this.inbox.store.getConfig().dispatcher
+      // A probe never takes an old task back. Select a new provider only for
+      // the head of the queue, before granting its first ticket.
+      if (this.recovery && q.homeRecovery?.down && row.provider === 'home' && row.attempt === 0) {
+        if (this.mayUse(row, 'codex')) {
+          row.provider = 'codex'
+          row.progress = 'Home 恢复中，等待备用执行者'
+        } else answer(row, 'Home 恢复中，本单未获备用授权，任务未执行。', true)
+        return true
+      }
       if (!cfg?.claimMode || cfg.homeSessionId !== this.policy.homeSessionId ||
           (t.provider !== 'home' && (t.provider === 'local' || !this.mayUse(row, t.provider)))) {
         answer(row, '授权已变更，未派发。', true)
@@ -174,12 +192,17 @@ export class ProviderRouter {
     const info = await this.inbox.run(['orchestration', 'worker-show', '--dispatch', id, '--full'])
     const d = info.dispatch, w = info.worker, resource = info.terminalResource
     if (d?.id !== id || w?.dispatchId !== id || d.hostScope?.kind !== 'local' ||
-        !receiptId(d.assigneeHandle) || d.assigneeHandle !== w.agentTerminalHandle || d.assigneeHandle === this.inbox.sender ||
         !receiptId(d.taskId) || !receiptId(d.runId) || (receipt.taskId && d.taskId !== receipt.taskId) ||
         (receipt.runId && d.runId !== receipt.runId) || info.projection?.provider?.id !== t.provider ||
-        d.capabilityRevokedAt || w.state !== 'ready' || w.startOptions?.terminal ||
+        w.startOptions?.terminal ||
         !t.fallbackWorktree || !w.worktreeId?.endsWith('::' + fs.realpathSync(t.fallbackWorktree)) ||
-        w.startOptions?.agent !== t.provider ||
+        w.startOptions?.agent !== t.provider) throw new Error('dispatch_unverified')
+    if (['failed', 'exited', 'stopped'].includes(w.state) && d.terminationReason !== 'lost') {
+      this.rotate(t, 'worker_failed')
+      return
+    }
+    if (!receiptId(d.assigneeHandle) || d.assigneeHandle !== w.agentTerminalHandle || d.assigneeHandle === this.inbox.sender ||
+        d.capabilityRevokedAt || w.state !== 'ready' ||
         resource?.ownerDispatchId !== id || resource.originDispatchId !== id ||
         resource.terminalHandle !== d.assigneeHandle || info.observation?.exactWorker !== true) {
       throw new Error('dispatch_unverified')
@@ -205,7 +228,7 @@ export class ProviderRouter {
   }
 
   private rotate(t: Request, reason: string): void {
-    const changed = this.inbox.update(t, row => {
+    const changed = this.inbox.update(t, (row, q) => {
       if (row.claimedAt && ['started', 'fallback_started'].includes(row.status)) {
         verification(row)
         return true
@@ -222,6 +245,7 @@ export class ProviderRouter {
       delete row.dispatchId
       delete row.uncertain
       delete row.healthAt
+      if (row.provider === 'home' && reason !== 'unknown') this.recovery?.schedule(q)
       const candidate = row.provider === 'home' ? 'codex' : row.provider === 'codex' ? 'antigravity' : null
       if (reason === 'unknown') verification(row)
       else if (candidate && this.mayUse(row, candidate)) {
@@ -252,7 +276,12 @@ export class ProviderRouter {
       } else {
         if (!t.dispatchId || (p?.dispatchId ?? p?.dispatch_id) !== t.dispatchId ||
             (p?.taskId ?? p?.task_id) !== t.workerTask ||
+            (p?.runId && p.runId !== t.runId) ||
             ![t.identity, 'dispatch:' + t.dispatchId].includes(row.from_handle)) continue
+        if (rejected.test(p?.errorCode ?? '')) {
+          this.rotate(t, 'worker_failed')
+          return
+        }
         if (row.type === 'worker_done') {
           if (p.outcome === 'failed') this.rotate(t, 'worker_failed')
           else if (p.outcome === 'succeeded') {

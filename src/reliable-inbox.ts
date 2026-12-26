@@ -102,6 +102,10 @@ export class ReliableInbox {
       }
     }
     this.transaction(q => {
+      if (!cfg.recoverHome) delete q.homeRecovery
+      if (q.homeRecovery && (typeof q.homeRecovery.down !== 'boolean' ||
+          !Number.isSafeInteger(q.homeRecovery.due) || !Number.isInteger(q.homeRecovery.failures) ||
+          q.homeRecovery.failures < 0 || q.homeRecovery.failures > 3)) throw new Error('Home 探针状态异常')
       if (q.tasks.some(t => !isRequest(t) && (t.hold || !t.deliveredAt || t.reply))) {
         throw new Error('请先排空旧调度队列')
       }
@@ -161,11 +165,11 @@ export class ReliableInbox {
     }, { timeoutMs: 250, staleMs: Infinity })
   }
 
-  update(ticket: Request, change: (t: Request) => boolean): boolean {
+  update(ticket: Request, change: (t: Request, q: Queue) => boolean): boolean {
     return this.transaction(q => {
       const t = q.tasks.filter(isRequest).find(x => x.requestId === ticket.requestId)
       if (!t || t.attempt !== ticket.attempt || t.deliveredAt) return false
-      return change(t)
+      return change(t, q)
     })
   }
 
@@ -175,7 +179,8 @@ export class ReliableInbox {
     const q = this.read()
     const held = q.tasks.find(t => t.hold)
     return ' 可靠收件，未完成 ' + q.tasks.filter(t => !t.deliveredAt).length +
-      (held ? '，待核实 #' + held.id : '') + (q.pauseReason ? '，' + q.pauseReason : '')
+      (held ? '，待核实 #' + held.id : '') + (q.homeRecovery?.down ? '，Home 恢复探测中' : '') +
+      (q.pauseReason ? '，' + q.pauseReason : '')
   }
   flushWindow(): void { /* One inbound id is one independently acknowledged request. */ }
   enqueue(_bot: string, _explicit: boolean, item: InboundBatchItem, _window: number, now = Date.now()): void {
@@ -363,7 +368,8 @@ export class ReliableInbox {
 
   async tick(): Promise<void> {
     const now = Date.now()
-    for (const t of this.tasks.filter(isRequest)) {
+    const q = this.read()
+    for (const t of q.tasks.filter(isRequest)) {
       if (t.deliveredAt) continue
       if (this.router && t.claimMode) {
         this.router.observe(t, now, this.stopped)
@@ -383,6 +389,7 @@ export class ReliableInbox {
       }
       this.background('send:' + t.id, () => this.deliver(t))
     }
+    if (!this.stopped) this.router?.maintain(q, now)
     if (this.stopped) await Promise.all(this.jobs.values())
   }
 

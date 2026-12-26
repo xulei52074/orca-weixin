@@ -12,6 +12,7 @@ export interface InboundBatchItem {
   createdAt: number
   text: string
   quoteSummary: string
+  hasQuote?: boolean
   downloaded: DownloadedMedia[]
   failedMedia: { label: string; error: string }[]
 }
@@ -56,6 +57,12 @@ export interface Queue {
   quotaErrors: number
   tasks: DispatchTask[]
   receivedIds?: string[]
+  homeRecovery?: {
+    down: boolean
+    failures: number
+    due: number
+    probe?: { nonce: string; sentAt: number; mailId?: string }
+  }
   pauseUntil: number
   pauseReason: string
 }
@@ -147,6 +154,10 @@ export class Dispatcher {
   static open(store: StateStore, account: AccountRecord, opts: DispatchOptions): Dispatcher | ReliableInbox | null {
     const cfg = read<Partial<PersistedBridgeConfig>>(store, 'config.json', {}).dispatcher ?? { enabled: false }
     if (typeof cfg.enabled !== 'boolean') throw new Error('dispatcher.enabled 配置无效')
+    if ([cfg.recoverHome, cfg.backlogKeepAlive].some(v => v !== undefined && typeof v !== 'boolean') ||
+        (cfg.backlogKeepAlive && !cfg.recoverHome) || (cfg.recoverHome && !cfg.claimMode)) {
+      throw new Error('保活需要启用 recoverHome，恢复探针需要启用 claimMode')
+    }
     if (cfg.reliableInbox !== undefined && typeof cfg.reliableInbox !== 'boolean') throw new Error('reliableInbox 配置无效')
     if (!cfg.reliableInbox && (cfg.claimMode || cfg.fallbackAgents?.length)) {
       throw new Error('请先启用可靠收件')

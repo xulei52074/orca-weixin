@@ -4,7 +4,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { test, assert } from 'orca/testing'
-import { Dispatcher, type InboundBatchItem } from './dispatcher'
+import { Dispatcher, type InboundBatchItem, type Queue } from './dispatcher'
 import { ReliableInbox, type Request } from './reliable-inbox'
 import { StateStore } from './state'
 import { WeixinBridgeService, launchErrorCode } from './bridge'
@@ -77,11 +77,14 @@ function fixture() {
     fallbackAgents: ['codex', 'antigravity'], fallbackWorktree: dir, senderIncarnationId: 'pinned'
   } })
   const starts: string[] = [], specs: string[] = [], calls: string[][] = [], sent: string[] = [], errors: string[] = []
-  const mail: any[] = []
+  const mail: any[] = [], probes: string[] = []
   const failures: Record<string, string> = {}
   const f = {
     dir, store, starts, calls, specs, sent, errors, mail, failures, mismatch: false, proof: 'absent',
-    recipient: 'pinned', busy: false, foreignWorker: false,
+    recipient: 'pinned', busy: false, foreignWorker: false, probes, probeFails: false, failedWorker: '',
+    recovery: () => store.readJson<Queue | null>('dispatch-queue.json', null)?.homeRecovery,
+    enableRecovery: () => store.saveConfig({ dispatcher: { ...store.getConfig().dispatcher!,
+      recoverHome: true, backlogKeepAlive: true } }),
     row: (i = 0): Request => store.readJson<any>('dispatch-queue.json', {}).tasks[i],
     open: () => Dispatcher.open(store, acct, {
       cliPath: cli, check: () => '', log: e => errors.push(e), send: async text => { sent.push(text) },
@@ -98,6 +101,15 @@ function fixture() {
           return JSON.stringify({ agents: f.busy ? [{ kind: 'terminal', state: 'working' }] : [] })
         }
         if (args[1] === 'send' || args[1] === 'worker-start') {
+          if (args.includes('WX_PROBE')) {
+            assert.equal(arg('--from'), sender)
+            assert.equal(arg('--to'), 'bot:Entry')
+            assert.ok(!args.join('').includes(body) && !args.includes('--body-file') && !args.includes('--terminal'))
+            assert.ok(arg('--body').endsWith('WX_READY ' + arg('--retry-request')))
+            probes.push(arg('--retry-request'))
+            if (f.probeFails) throw new Error('provider_unavailable')
+            return JSON.stringify({ result: { messageId: 'probe-' + probes.length } })
+          }
           const agent = args[1] === 'send' ? 'home' : arg('--agent')
           starts.push(agent)
           assert.equal(arg('--from'), sender)
@@ -115,7 +127,8 @@ function fixture() {
           return JSON.stringify({ result: {
             dispatch: { id: f.mismatch ? 'ctx_other' : id, taskId: 'task_' + agent,
               assigneeHandle: handle, runId: 'run_fixture', hostScope: { kind: 'local' } },
-            worker: { dispatchId: id, state: 'ready', agentTerminalHandle: handle, worktreeId: 'repo::' + dir,
+            worker: { dispatchId: id, state: f.failedWorker === agent ? 'failed' : 'ready',
+              agentTerminalHandle: handle, worktreeId: 'repo::' + dir,
               startOptions: { agent, terminal: null } },
             observation: { exactWorker: true },
             terminalResource: { ownerDispatchId: id, originDispatchId: f.foreignWorker ? 'other' : id, terminalHandle: handle },
@@ -126,7 +139,8 @@ function fixture() {
           assert.ok([sender, 'run:run_fixture'].includes(arg('--terminal')))
           return JSON.stringify({ result: { messages: mail } })
         }
-        if (args[1] === 'request-show') return JSON.stringify({ result: { requestId: arg('--request'), state: f.proof } })
+        if (args[1] === 'request-show') return JSON.stringify({ result: { requestId: arg('--request'),
+          ...(f.proof === 'confirmed' ? { state: 'completed', receipt: { messageId: 'confirmed' } } : { state: f.proof }) } })
         if (args[1] === 'chats') return JSON.stringify({ chats: [{ home: true }] })
         throw new Error('unexpected')
       }
@@ -490,4 +504,263 @@ test('claim integration: real execFile with isolated CLI and sender, worker_done
     variables.forEach((k, i) => { if (old[i] === undefined) delete process.env[k]; else process.env[k] = old[i] })
     fs.rmSync(f.dir, { recursive: true, force: true })
   }
+})
+
+test('recovery: 15/30/60/120s empty probes, pause gate, idle cutoff and next cold start', async () => {
+  const f = fixture()
+  f.enableRecovery()
+  let d = f.open()
+  try {
+    f.failures.home = 'provider-open-failed'
+    f.probeFails = true
+    d.receive(f.item('1', '未授权备用'), false)
+    await d.pump()
+    await until(() => !!f.recovery())
+    const schedule: number[] = []
+    for (const delay of [15, 30, 60, 120]) {
+      const remaining = f.recovery()!.due - Date.now()
+      assert.ok(remaining <= delay * 1000 && remaining > delay * 1000 - 1500)
+      schedule.push(delay)
+      await d.tick()
+      assert.equal(f.probes.length, schedule.length - 1)
+      d.transaction(q => { q.homeRecovery!.due = Date.now() - 1; return true })
+      if (delay === 30) {
+        await d.idle()
+        d = f.open()
+        const file = f.store.filePath('dispatcher-paused')
+        fs.writeFileSync(file, '')
+        await d.tick()
+        assert.equal(f.probes.length, 1)
+        fs.unlinkSync(file)
+      }
+      await d.tick()
+      await until(() => f.probes.length === schedule.length && !f.recovery()?.probe)
+    }
+    console.log('recovery scheduled_s=' + schedule.join('/') + ' unique_probes=' + new Set(f.probes).size)
+    assert.equal(new Set(f.probes).size, 4)
+    assert.ok(!f.recovery())
+    assert.equal(f.starts.length, 1)
+    await d.tick()
+    assert.equal(f.probes.length, 4)
+    delete f.failures.home
+    d.receive(f.item('2'), false)
+    await d.pump()
+    await until(() => !!f.row(1).mailId)
+    assert.equal((await command(f.dir, claimArgs(f.dir, f.row(1)))).code, 0)
+    assert.deepEqual(f.starts, ['home', 'home'])
+  } finally { await f.cleanup(d) }
+})
+
+test('recovery: valid correlated empty reply only, no takeover reversal, next request returns to Home', async () => {
+  const f = fixture()
+  f.enableRecovery()
+  let d = f.open()
+  try {
+    f.failures.home = 'provider-open-failed'
+    d.receive(f.item(), false)
+    await d.pump()
+    await until(() => !!f.recovery())
+    await d.pump()
+    await until(() => !!f.row().dispatchId)
+    const t = f.row()
+    assert.equal((await command(f.dir, claimArgs(f.dir, t), t.identity)).code, 0)
+    d.receive(f.item('next'), false)
+    d.transaction(q => { q.homeRecovery!.due = Date.now() - 1; return true })
+    await d.tick()
+    await until(() => !!f.recovery()?.probe?.mailId)
+    const probe = f.recovery()!.probe!
+    const ok = { from_handle: 'bot:Entry', thread_id: probe.mailId, body: 'WX_READY ' + probe.nonce,
+      payload: { botAnswer: { from: 'Entry' } } }
+    f.mail.push({ ...ok, body: 'WX_READY stale' }, { ...ok, from_handle: 'bot:Other' },
+      { ...ok, type: 'status', payload: null })
+    await d.tick()
+    await d.idle()
+    assert.ok(f.recovery()?.down)
+    d = f.open()
+    f.mail.push(ok)
+    await d.tick()
+    await until(() => !f.recovery())
+    assert.deepEqual(f.starts, ['home', 'codex'])
+    assert.equal(f.row().status, 'fallback_started')
+    assert.equal(f.row().identity, t.identity)
+    assert.ok(!f.sent.length && f.probes.length === 1)
+    delete f.failures.home
+    const file = path.join(f.dir, 'answer')
+    fs.writeFileSync(file, 'done', { mode: 0o600 })
+    assert.equal((await command(f.dir, ['submit', ...argsFor(t), '--complete', '--text-file', file], t.identity)).code, 0)
+    f.mail.push({ type: 'worker_done', from_handle: t.identity,
+      payload: { dispatchId: t.dispatchId, taskId: t.workerTask, outcome: 'succeeded' } })
+    await pause(1010)
+    await d.tick()
+    await until(() => f.row().status === 'answered')
+    await d.pump()
+    await until(() => !!f.row(1).mailId)
+    assert.deepEqual(f.starts, ['home', 'codex', 'home'])
+  } finally { await f.cleanup(d) }
+})
+
+test('recovery: warming is bounded to backup backlog, expired probe never reuses a nonce or credentials', async () => {
+  const f = fixture()
+  f.enableRecovery()
+  const d = f.open()
+  try {
+    await d.tick()
+    assert.equal(f.probes.length, 0)
+    f.failures.home = 'provider_unavailable'
+    d.receive(f.item(), false)
+    await d.pump()
+    await until(() => !!f.recovery())
+    await d.pump()
+    await until(() => !!f.row().dispatchId)
+    const t = f.row()
+    assert.equal((await command(f.dir, claimArgs(f.dir, t), t.identity)).code, 0)
+    d.transaction(q => { delete q.homeRecovery; return true })
+    await d.tick()
+    assert.equal(f.probes.length, 0)
+    d.receive(f.item('waiting'), false)
+    d.update(f.row(1), row => { row.readyAt = Date.now() - 61000; return true })
+    await d.tick()
+    await until(() => !!f.recovery()?.probe?.mailId)
+    assert.ok(!f.recovery()!.down)
+    d.transaction(q => { q.homeRecovery!.probe!.sentAt -= 13000; return true })
+    await d.tick()
+    assert.ok(!f.recovery())
+    await d.tick()
+    assert.equal(f.probes.length, 1)
+    assert.equal(f.row().identity, t.identity)
+    assert.equal(f.row(1).status, 'received')
+    assert.deepEqual(f.starts, ['home', 'codex'])
+  } finally { await f.cleanup(d) }
+})
+
+const network = fileURLToPath(new URL('../scripts/network-read.mjs', import.meta.url))
+const fakeNetwork = fileURLToPath(new URL('./fixtures/network.cjs', import.meta.url))
+
+function networkFixture(dir: string, mode: string, target: string) {
+  const folder = path.join(dir, '.config/orca-weixin')
+  fs.mkdirSync(folder, { recursive: true, mode: 0o700 })
+  const argv = [process.execPath, fakeNetwork]
+  fs.writeFileSync(path.join(folder, 'network-read.json'), JSON.stringify({ netbird: argv, ikuai: argv }), { mode: 0o600 })
+  fs.writeFileSync(path.join(dir, 'mode'), mode)
+  return new Promise<{ code: number | null; status: string; elapsedMs: number; records?: number }>((resolve, reject) => {
+    const child = spawn(process.execPath, [network, target], {
+      env: { ...env(dir), TEST_SHOULD_NOT_PASS: 'fixture-private' }, stdio: ['ignore', 'pipe', 'pipe'] })
+    let out = '', err = ''
+    child.stdout.on('data', buf => { out += buf })
+    child.stderr.on('data', buf => { err += buf })
+    child.once('error', reject)
+    child.once('close', code => {
+      try {
+        assert.ok(!err && !/fixture-private|disconnected|ENOTFOUND/.test(out))
+        resolve({ code, ...JSON.parse(out) })
+      } catch (error) { reject(error) }
+    })
+  })
+}
+
+test('isolation: DDNS failure, NetBird offline, successful filtered reads, rejected tool and unsafe config', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wx-network-'))
+  try {
+    for (const mode of ['ddns', 'offline', 'peers', 'wan']) {
+      const target = mode === 'wan' ? 'ikuai' : 'netbird'
+      const result = await networkFixture(root, mode, target)
+      assert.equal(fs.readFileSync(path.join(root, 'called'), 'utf8'),
+        target === 'ikuai' ? 'get_wan_status' : 'list_accessible_peers')
+      fs.unlinkSync(path.join(root, 'called'))
+      if (mode === 'ddns' || mode === 'offline') {
+        assert.equal(result.code, 1)
+        assert.equal(result.status, 'unavailable')
+      } else {
+        assert.equal(result.code, 0)
+        assert.equal(result.records, 1)
+      }
+      console.log('network fixture=' + mode + ' status=' + result.status)
+    }
+    assert.equal((await networkFixture(root, 'wan', 'write')).status, 'invalid_request')
+    fs.chmodSync(path.join(root, '.config/orca-weixin/network-read.json'), 0o644)
+    assert.equal((await networkFixture(root, 'wan', 'ikuai')).status, 'config_rejected')
+    assert.ok(!fs.existsSync(path.join(root, 'called')))
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test('isolation: hanging MCP killed at 8s while a cold Home claims and answers through the bridge', async () => {
+  const f = fixture()
+  f.enableRecovery()
+  const d = f.open()
+  try {
+    const hung = networkFixture(f.dir, 'hang', 'ikuai')
+    const pid = path.join(f.dir, 'pid')
+    await until(() => fs.existsSync(pid))
+    const started = Date.now()
+    d.receive(f.item(), false)
+    await d.pump()
+    await until(() => !!f.row().mailId)
+    const t = f.row()
+    assert.equal((await command(f.dir, claimArgs(f.dir, t))).code, 0)
+    const file = path.join(f.dir, 'reply')
+    fs.writeFileSync(file, 'cold reply', { mode: 0o600 })
+    assert.equal((await command(f.dir, ['submit', ...argsFor(t), '--complete', '--text-file', file])).code, 0)
+    await d.tick()
+    await until(() => !!f.row().deliveredAt)
+    const elapsed = Date.now() - started
+    assert.ok(elapsed < 5000)
+    assert.deepEqual(f.sent, ['【#1】\ncold reply'])
+    const result = await hung
+    assert.equal(result.code, 1)
+    assert.equal(result.status, 'timeout')
+    assert.ok(result.elapsedMs >= 7900 && result.elapsedMs < 9500)
+    assert.throws(() => process.kill(Number(fs.readFileSync(pid, 'utf8')), 0), /ESRCH/)
+    console.log('network hang_timeout_ms=' + result.elapsedMs + ' isolated_home_reply_ms=' + elapsed)
+    assert.equal(f.probes.length, 0)
+  } finally { await f.cleanup(d) }
+})
+
+test('claim: confirmed receipt only repairs mailbox correlation, late launch rejection after pickup holds ownership', async () => {
+  const f = fixture(), d = f.open()
+  try {
+    f.failures.home = 'unknown'
+    f.proof = 'confirmed'
+    d.receive(f.item(), false)
+    await d.pump()
+    await until(() => f.row().mailId === 'confirmed')
+    const t = f.row()
+    assert.ok(!t.uncertain)
+    assert.equal((await command(f.dir, claimArgs(f.dir, t))).code, 0)
+    f.mail.push({ type: 'status', from_handle: 'bot:Entry', thread_id: t.mailId, payload: { errorCode: 'provider-open-failed' } })
+    await d.tick()
+    await until(() => f.row().status === 'verify')
+    await d.pump()
+    assert.deepEqual(f.starts, ['home'])
+    assert.equal(f.row().identity, home)
+    assert.ok(!f.row().revoked)
+  } finally { await f.cleanup(d) }
+})
+
+test('claim: failed worker-show before claim, degraded Home bypass only with explicit fallback authorization', async () => {
+  const f = fixture()
+  f.enableRecovery()
+  const d = f.open()
+  try {
+    f.failures.home = 'provider_unavailable'
+    f.failedWorker = 'codex'
+    d.receive({ ...f.item('quote'), hasQuote: true }, false)
+    await d.pump()
+    await until(() => !!f.recovery())
+    assert.equal(f.row().status, 'failed')
+    d.receive(f.item('1', '普通消息'), false)
+    d.receive(f.item('2'), false)
+    await d.pump()
+    await until(() => f.row(1).status === 'failed')
+    await d.pump()
+    await until(() => f.row(2).provider === 'codex')
+    await d.pump()
+    await until(() => f.row(2).provider === 'antigravity')
+    await d.pump()
+    await until(() => !!f.row(2).dispatchId)
+    const t = f.row(2)
+    assert.deepEqual(f.starts, ['home', 'codex', 'antigravity'])
+    assert.equal(t.revoked?.length, 1)
+    assert.equal(t.revoked?.[0].provider, 'codex')
+    assert.equal((await command(f.dir, claimArgs(f.dir, t), t.identity)).code, 0)
+  } finally { await f.cleanup(d) }
 })

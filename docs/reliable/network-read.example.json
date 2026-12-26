@@ -1,0 +1,4 @@
+{
+  "netbird": ["/absolute/path/to/python3", "/absolute/path/to/netbird_mcp_proxy.py"],
+  "ikuai": ["/absolute/path/to/approved-read-only/run_local.sh"]
+}

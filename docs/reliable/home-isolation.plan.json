@@ -1,0 +1,12 @@
+{
+  "apply": false,
+  "target": { "bot": "<existing-entry-bot>", "chat": "Home", "sessionId": "<verified-home-session-id>" },
+  "desired": {
+    "hostMcpServers": false,
+    "externalMcpServers": [],
+    "idleMinutes": 240,
+    "scope": "this-home-only"
+  },
+  "onUnsupportedScope": "stop",
+  "restore": "saved-original-values"
+}

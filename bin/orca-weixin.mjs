@@ -1047,7 +1047,7 @@ async function requestCommand(command, args) {
         !t.fallbackWorktree || t.fallbackWorktree !== policy.fallbackWorktree ||
         fs.realpathSync(t.fallbackWorktree) !== fs.realpathSync(process.cwd()) ||
         (t.scope !== "read-only" && !(t.scope === "authorized" && policy.fallbackScope === "authorized")) ||
-        item.downloaded.length || item.failedMedia.length || item.quoteSummary)) throw new Error("not_authorized");
+        item.downloaded.length || item.failedMedia.length || item.quoteSummary || item.hasQuote)) throw new Error("not_authorized");
     const digest = crypto.createHash("sha256").update(fs.readFileSync(ticket)).digest();
     const expected = Buffer.from(t.ticketHash, "hex");
     if (digest.length !== expected.length || !crypto.timingSafeEqual(digest, expected)) throw new Error("invalid");

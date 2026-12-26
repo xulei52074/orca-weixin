@@ -1,0 +1,20 @@
+{
+  "routingMode": "unified",
+  "entryBot": "<existing-entry-bot>",
+  "terminalHandle": "<dedicated-terminal-handle>",
+  "autoStart": false,
+  "dispatcher": {
+    "enabled": false,
+    "ownerUserId": "<verified-owner>",
+    "senderIncarnationId": "<dedicated-terminal-incarnation>",
+    "reliableInbox": false,
+    "claimMode": false,
+    "homeSessionId": "<verified-home-session-id>",
+    "fallbackAgents": [],
+    "fallbackScope": "read-only",
+    "fallbackWorktree": "/absolute/path/to/approved-isolated-worktree",
+    "recoverHome": false,
+    "backlogKeepAlive": false,
+    "timeoutMs": 1800000
+  }
+}

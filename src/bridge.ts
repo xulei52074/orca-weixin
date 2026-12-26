@@ -2316,7 +2316,7 @@ export class WeixinBridgeService {
       // Persist before any bot lookup, typing call or local command reply. Reliable
       // mode pins Home and never lets a routing hint widen the recipient list.
       this.reliable.receive({
-        msgId, createdAt: msg.create_time_ms || Date.now(), text, quoteSummary, downloaded,
+        msgId, createdAt: msg.create_time_ms || Date.now(), text, quoteSummary, hasQuote: !!extracted.quoteRef, downloaded,
         failedMedia: failedMedia.map(m => ({ label: m.label, error: 'download_failed' }))
       }, this.isStopCommand(text))
       return

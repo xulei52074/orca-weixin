@@ -27,6 +27,8 @@ export interface PersistedBridgeConfig extends BridgeConfigView {
     fallbackAgents?: ('codex' | 'antigravity')[]
     fallbackScope?: 'read-only' | 'authorized'
     fallbackWorktree?: string
+    recoverHome?: boolean
+    backlogKeepAlive?: boolean
   }
   /** Quiet window (ms) used to merge a burst of owner messages. */
   coalesceWindowMs?: number
