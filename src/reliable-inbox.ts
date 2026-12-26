@@ -369,13 +369,17 @@ export class ReliableInbox {
         row.senderInstance !== this.incarnation || !this.homeSession || row.identity !== this.homeSession ||
         !row.mailId || row.mailId !== t.mailId || row.orcaRetryReqId !== t.orcaRetryReqId ||
         !row.startedAt || !row.deadline || Date.now() >= row.deadline || homePrompt(row) !== homePrompt(t)) return
+    return this.createdRun(tasks, row.startedAt, row.id)
+  }
+
+  private createdRun(tasks: Request[], startedAt: number, beforeId = Infinity): Request | undefined {
     // Older retained rows have no runCreated hint. They still need a full
     // server-side creation receipt, just like rows with a positive hint.
-    const candidates = tasks.filter(x => x.id < row.id && x.runId && (x.runCreated === undefined || x.runCreated === true) &&
+    const candidates = tasks.filter(x => x.id < beforeId && x.runId && (x.runCreated === undefined || x.runCreated === true) &&
       x.sender === this.sender && x.senderInstance === this.incarnation)
     const prior = candidates[0]
     if (candidates.length !== 1 || !prior.claimMode || prior.status !== 'answered' || !prior.claimedAt ||
-        !prior.deliveredAt || prior.deliveredAt > row.startedAt || prior.bot !== this.home ||
+        !prior.deliveredAt || prior.deliveredAt > startedAt || prior.bot !== this.home ||
         (prior.provider !== 'codex' && prior.provider !== 'antigravity') || !prior.authorized?.includes(prior.provider) ||
         !prior.fallbackWorktree || !prior.orcaRetryReqId || !prior.dispatchId || !prior.workerTask ||
         !prior.identity || prior.identity === this.sender || !/^run_[\w-]+$/.test(prior.runId!)) return
@@ -393,9 +397,16 @@ export class ReliableInbox {
     return live(shown) && shown.run.created_at === bound.run.created_at && !!shown.run.created_at
   }
 
-  private async runFinal(t: Request): Promise<void> {
-    if (Date.now() < this.nextRunCheck) return
-    const prior = this.runOrigin(this.read(), t)
+  private async verifiedRunReply(opts: {
+    origin: (q: Queue) => Request | undefined
+    retryId: string
+    mailId: string
+    prompt: string
+    matches: (row: any) => boolean
+  }) {
+    const session = this.homeSession
+    if (!session || Date.now() < this.nextRunCheck) return
+    const prior = opts.origin(this.read())
     if (!prior) return
     this.nextRunCheck = Date.now() + 3000
     if (!await this.ownsRun(prior.runId!)) return
@@ -418,24 +429,48 @@ export class ReliableInbox {
         !w.worktreeId?.endsWith('::' + fs.realpathSync(prior.fallbackWorktree!)) ||
         resource?.ownerDispatchId !== d.id || resource.originDispatchId !== d.id ||
         resource.terminalHandle !== prior.identity || info.observation?.exactWorker !== true) return
-    const send = await receipt(t.orcaRetryReqId!, 'orchestration.send')
+    const send = await receipt(opts.retryId, 'orchestration.send')
     const m = send?.message
-    if (m?.id !== t.mailId || m.from_handle !== this.sender || m.type !== 'question' ||
-        m.delivery_contract !== 'current_delivery' || !payloadOf(m)?.botRequest || m.body !== homePrompt(t) ||
-        await this.currentHome() !== t.identity) return
-    const sameOrigin = (q: Queue) => JSON.stringify(this.runOrigin(q, t)) === JSON.stringify(prior)
+    if (m?.id !== opts.mailId || m.from_handle !== this.sender || m.type !== 'question' ||
+        m.delivery_contract !== 'current_delivery' || !payloadOf(m)?.botRequest || m.body !== opts.prompt ||
+        await this.currentHome() !== session) return
+    const sameOrigin = (q: Queue) => JSON.stringify(opts.origin(q)) === JSON.stringify(prior)
     if (!sameOrigin(this.read())) return
     const target = 'run:' + prior.runId
     const data = await this.run(['orchestration', 'inbox', '--terminal', target, '--full', '--limit', '500'])
     if (data.truncated) return
     const matches = (data.messages ?? data.delivery?.messages ?? []).filter((r: any) =>
       r?.run_id === prior.runId && typeof r.id === 'string' && /^msg_[\w-]+$/.test(r.id) &&
-      r.type === 'status' && r.from_handle === 'orca_session_id:' + t.identity &&
-      homeMail(r, t.bot, t.mailId!, { sender: target, session: t.identity! }) && finalText(r, t))
-    if (matches.length !== 1 || !await this.ownsRun(prior.runId!) || await this.currentHome() !== t.identity) return
+      r.type === 'status' && r.from_handle === 'orca_session_id:' + session &&
+      homeMail(r, this.home, opts.mailId, { sender: target, session }) && opts.matches(r))
+    if (matches.length !== 1 || !await this.ownsRun(prior.runId!) || await this.currentHome() !== session) return
+    return { message: matches[0], sameOrigin }
+  }
+
+  async runProbe(nonce: string, mailId: string, prompt: string, current: (q: Queue) => boolean): Promise<void> {
+    const result = await this.verifiedRunReply({
+      origin: q => current(q) ? this.createdRun(q.tasks.filter(isRequest), q.homeRecovery!.probe!.sentAt) : undefined,
+      retryId: nonce, mailId, prompt,
+      matches: row => typeof row.body === 'string' && row.body.trim() === 'WX_READY ' + nonce
+    })
+    if (!result) return
+    this.transaction(q => {
+      if (!result.sameOrigin(q)) return false
+      // This receipt grants no execution right. Never mutate a task here.
+      delete q.homeRecovery
+      return true
+    })
+  }
+
+  private async runFinal(t: Request): Promise<void> {
+    const result = await this.verifiedRunReply({
+      origin: q => this.runOrigin(q, t), retryId: t.orcaRetryReqId!, mailId: t.mailId!,
+      prompt: homePrompt(t), matches: row => !!finalText(row, t)
+    })
+    if (!result) return
     this.update(t, (row, q) => {
-      if (!sameOrigin(q)) return false
-      answer(row, finalText(matches[0], t))
+      if (!result.sameOrigin(q)) return false
+      answer(row, finalText(result.message, t))
       return true
     })
   }

@@ -61,7 +61,10 @@ export interface Queue {
     down: boolean
     failures: number
     due: number
-    probe?: { nonce: string; sentAt: number; mailId?: string }
+    probe?: {
+      nonce: string; sentAt: number; mailId?: string
+      sender?: string; senderInstance?: string; bot?: string; session?: string
+    }
   }
   pauseUntil: number
   pauseReason: string

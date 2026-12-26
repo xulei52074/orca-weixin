@@ -5,6 +5,8 @@ import { isRequest, payloadOf, type ReliableInbox } from './reliable-inbox'
 
 const DELAYS = [15_000, 30_000, 60_000, 120_000]
 const PROBE_TIMEOUT = 12_000
+const probeBody = (nonce: string) =>
+  '空探针。不要执行任务、取件、调用外部工具或发微信。仅用 orchestration reply 对本条回复 WX_READY ' + nonce
 type Policy = NonNullable<PersistedBridgeConfig['dispatcher']>
 
 // Runs only from the existing forwarder. The independent probe record cannot
@@ -33,10 +35,19 @@ export class HomeRecovery {
       current.backlogKeepAlive === this.policy.backlogKeepAlive && !this.inbox.paused()
   }
 
-  private finish(nonce: string, ok: boolean): void {
+  private current(q: Queue, nonce: string, id: string): boolean {
+    const p = q.homeRecovery?.probe
+    if (!p || p.nonce !== nonce || p.mailId !== id || !this.enabled()) return false
+    const age = Date.now() - p.sentAt
+    return age >= 0 && age < PROBE_TIMEOUT && p.sender === this.inbox.sender &&
+      p.senderInstance === this.inbox.incarnation && p.bot === this.inbox.home &&
+      p.session === this.policy.homeSessionId
+  }
+
+  private finish(nonce: string, ok: boolean, id?: string): void {
     this.inbox.transaction(q => {
       const state = q.homeRecovery
-      if (!state || state.probe?.nonce !== nonce) return false
+      if (!state || state.probe?.nonce !== nonce || (ok && (!id || !this.current(q, nonce, id)))) return false
       if (ok || !state.down) {
         // A failed optional warm-up alone is not a provider outage.
         delete q.homeRecovery
@@ -60,7 +71,7 @@ export class HomeRecovery {
       if (!this.enabled()) throw new Error('disabled')
       const receipt = await this.inbox.run(['orchestration', 'send', '--from', this.inbox.sender,
         '--to', 'bot:' + this.inbox.home, '--type', 'question', '--subject', 'WX_PROBE',
-        '--body', '空探针。不要执行任务、取件、调用外部工具或发微信。仅用 orchestration reply 对本条回复 WX_READY ' + nonce,
+        '--body', probeBody(nonce),
         '--retry-request', nonce])
       if (typeof receipt.messageId !== 'string' || !receipt.messageId) throw new Error('no_receipt')
       this.inbox.transaction(q => {
@@ -77,8 +88,13 @@ export class HomeRecovery {
   private async check(nonce: string, id: string): Promise<void> {
     const data = await this.inbox.run(['orchestration', 'inbox', '--terminal', this.inbox.sender, '--full', '--limit', '500'])
     const rows = await this.inbox.homeReplies(data.messages ?? data.delivery?.messages ?? [], id)
-    if (rows.some(row => payloadOf(row)?.botAnswer &&
-        row.body?.trim() === 'WX_READY ' + nonce)) this.finish(nonce, true)
+    const matches = rows.filter(row => payloadOf(row)?.botAnswer && row.body?.trim() === 'WX_READY ' + nonce)
+    if (matches.length === 1) this.finish(nonce, true, id)
+    else if (!matches.length) {
+      // A dedicated sender may receive this exact reply exclusively in its
+      // own Run. Reuse the direct-reply proofs, never guess a mailbox.
+      await this.inbox.runProbe(nonce, id, probeBody(nonce), q => this.current(q, nonce, id))
+    }
   }
 
   tick(q: Queue, now: number): void {
@@ -101,7 +117,8 @@ export class HomeRecovery {
       if (current.homeRecovery?.probe || current.homeRecovery?.due !== state?.due ||
           (!state && !this.backlog(current, now))) return false
       const recovery = current.homeRecovery ??= { down: false, failures: 0, due: now }
-      recovery.probe = { nonce, sentAt: now }
+      recovery.probe = { nonce, sentAt: now, sender: this.inbox.sender,
+        senderInstance: this.inbox.incarnation, bot: this.inbox.home, session: this.policy.homeSessionId }
       return true
     })) return
     this.nextWarm = now + 120_000

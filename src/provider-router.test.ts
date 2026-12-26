@@ -784,6 +784,89 @@ test('recovery: valid correlated empty reply only, no takeover reversal, next re
   } finally { await f.cleanup(d) }
 })
 
+async function probeInRun(issue = '') {
+  const f = fixture()
+  f.enableRecovery()
+  const d = f.open()
+  try {
+    const now = Date.now() - 3000
+    d.receive(f.item('origin'), false, now)
+    d.transaction(q => {
+      Object.assign(q.tasks[0], { status: 'answered', provider: 'codex', attempt: 2,
+        sender, senderInstance: 'pinned', result: 'prior', claimedAt: now + 10, deliveredAt: now + 100,
+        identity: 'structworker_codex', workerTask: 'task_codex', dispatchId: 'ctx_codex',
+        runCreated: true, runId: 'run_fixture', orcaRetryReqId: 'launch' })
+      q.homeRecovery = { down: true, due: Date.now() - 2, failures: 0 }
+      return true
+    })
+    d.receive(f.item('next'), false)
+    await d.tick()
+    await until(() => !!f.recovery()?.probe?.mailId)
+    const probe = f.recovery()!.probe!
+    const before = JSON.stringify(d.tasks)
+    const reads: string[] = []
+    const run = d.opts.run
+    const original = f.calls.find(a => a.includes('WX_PROBE'))!
+    const runId = 'run_fixture'
+    const reply = { id: 'msg_probe', type: 'status', from_handle: 'orca_session_id:' + home,
+      to_handle: 'run:' + runId, run_id: runId, thread_id: probe.mailId, body: 'WX_READY ' + probe.nonce,
+      payload: { requestId: probe.mailId, botAnswer: { from: 'Entry' } } }
+    if (issue === 'stale') reply.body = 'WX_READY stale'
+    if (issue === 'foreign') reply.from_handle = 'orca_session_id:other'
+    if (issue === 'oldBinding') d.transaction(q => { q.homeRecovery!.probe!.senderInstance = 'other'; return true })
+    d.opts.run = async (args, opts) => {
+      const arg = (s: string) => args[args.indexOf(s) + 1]
+      if (args[1] === 'inbox') {
+        const address = arg('--terminal')
+        reads.push(address)
+        if (address === sender) return JSON.stringify({ messages: [] })
+        if (issue === 'paused') fs.writeFileSync(f.store.filePath('dispatcher-paused'), '')
+        if (issue === 'replaced') d.transaction(q => { q.homeRecovery!.probe!.nonce = 'new'; return true })
+        if (issue === 'expired') d.transaction(q => { q.homeRecovery!.probe!.sentAt -= 13000; return true })
+        return JSON.stringify({ messages: issue === 'duplicate' ? [reply, reply] : [reply] })
+      }
+      if (args[1] === 'run-current' || args[1] === 'run-show') return JSON.stringify({ run: {
+        id: runId, coordinator_handle: sender, consumer_generation: 1, legacy: 0, created_at: '2026-12-26T03:55:00Z' } })
+      if (args[1] === 'request-show') {
+        const key = arg('--request'), creator = key === 'launch'
+        return JSON.stringify({ state: 'completed', requestId: key,
+          method: creator ? 'orchestration.workerStart' : 'orchestration.send',
+          receipt: { mutation: { requestId: key }, ...(creator ? {
+            runId, dispatchId: 'ctx_codex', taskId: 'task_codex', state: 'ready', run: { id: runId, created: issue !== 'unproven' }
+          } : { message: { id: probe.mailId, type: 'question', delivery_contract: 'current_delivery',
+            from_handle: sender, body: issue === 'forged' ? 'other' : original[original.indexOf('--body') + 1], payload: { botRequest: {} } } }) } })
+      }
+      if (args[1] === 'worker-show') {
+        const info = JSON.parse(await run(args, opts)).result
+        info.dispatch.status = 'completed'
+        info.worker.state = 'succeeded'
+        return JSON.stringify(info)
+      }
+      if (args[1] === 'chats') return JSON.stringify({ bot: 'Entry', chats: [
+        { home: true, closed: false, id: home, homeOf: 'owner' }
+      ] })
+      return run(args, opts)
+    }
+    await d.tick()
+    await d.idle()
+    assert.equal(JSON.stringify(d.tasks), before, 'a probe must not change order state')
+    assert.equal(f.sent.length, 0)
+    assert.equal(f.starts.length, 0)
+    assert.deepEqual(f.errors, [])
+    return { reads, down: !!f.recovery()?.down }
+  } finally { await f.cleanup(d) }
+}
+
+test('recovery: only a verified Run and current Home can confirm a live empty probe without changing orders', async () => {
+  assert.deepEqual(await probeInRun(), { reads: [sender, 'run:run_fixture'], down: false })
+  for (const issue of ['oldBinding', 'unproven', 'forged']) {
+    assert.deepEqual(await probeInRun(issue), { reads: [sender], down: true }, issue)
+  }
+  for (const issue of ['stale', 'foreign', 'paused', 'replaced', 'expired', 'duplicate']) {
+    assert.deepEqual(await probeInRun(issue), { reads: [sender, 'run:run_fixture'], down: true }, issue)
+  }
+})
+
 test('recovery: warming is bounded to backup backlog, expired probe never reuses a nonce or credentials', async () => {
   const f = fixture()
   f.enableRecovery()
