@@ -3,7 +3,7 @@ import path from 'node:path'
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
 import { isReadOnly, type Queue } from './dispatcher'
 import { HomeRecovery } from './home-recovery'
-import { answer, homeMail, isRequest, payloadOf, verification, type ReliableInbox, type Request } from './reliable-inbox'
+import { answer, isRequest, payloadOf, verification, type ReliableInbox, type Request } from './reliable-inbox'
 import type { PersistedBridgeConfig } from './state'
 
 type Policy = NonNullable<PersistedBridgeConfig['dispatcher']>
@@ -268,11 +268,12 @@ export class ProviderRouter {
   private async poll(t: Request): Promise<void> {
     const target = t.runId ? 'run:' + t.runId : this.inbox.sender
     const data = await this.inbox.run(['orchestration', 'inbox', '--terminal', target, '--full', '--limit', '500'])
-    for (const row of data.messages ?? data.delivery?.messages ?? []) {
+    const rows = data.messages ?? data.delivery?.messages ?? []
+    const messages = t.provider === 'home' ? await this.inbox.homeReplies(rows, t.mailId!) : rows
+    for (const row of messages) {
       const p = payloadOf(row)
       if (row.to_handle && row.to_handle !== target && row.to_handle !== this.inbox.sender) continue
       if (t.provider === 'home') {
-        if (!homeMail(row, t.bot, t.mailId!)) continue
         if (rejected.test(p?.errorCode ?? '') || /^(provider-open-failed|provider_unavailable)$/.test(row.body)) {
           this.rotate(t, 'provider_unavailable')
           return

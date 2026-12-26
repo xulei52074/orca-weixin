@@ -54,6 +54,103 @@ function senderFixture(probe: (n: number) => object, send = async (_text: string
   }
 }
 
+const sessionMail = {
+  id: 'answer', type: 'status', from_handle: 'orca_session_id:stage-home', to_handle: terminal.handle,
+  thread_id: 'mail', payload: { requestId: 'mail', botAnswer: { from: 'Entry' } }
+}
+const openHome = { id: 'stage-home', home: true, closed: false, homeOf: 'owner' }
+
+test('reliable: real session-addressed Home answer needs the current owner, exact envelope and WX_FINAL marker', async () => {
+  const delivered: string[] = []
+  const f = senderFixture(() => ({ terminals: [terminal] }), async text => { delivered.push(text) })
+  const mail: any[] = []
+  let reads = 0
+  const bind = () => {
+    f.inbox.opts.run = async args => {
+      if (args[1] === 'inbox') return JSON.stringify({ messages: mail })
+      assert.deepEqual(args, ['bot', 'chats', '--bot', 'Entry', '--environment', 'local', '--json'])
+      reads++
+      return JSON.stringify({ result: { bot: 'Entry', chats: [openHome] } })
+    }
+  }
+  try {
+    await f.inbox.pump()
+    await until(() => f.row().status === 'started')
+    f.inbox.update(f.row(), row => { row.receivedAt = Date.now(); return true })
+    const body = 'WX_FINAL ' + f.row().requestId + '\naccepted'
+    mail.push({ ...sessionMail, body: 'WX_FINAL wrong\nforged' },
+      { ...sessionMail, from_handle: 'orca_session_id:other', body })
+    bind()
+    await f.inbox.tick()
+    await f.restart()
+    assert.equal(f.row().status, 'started')
+    assert.equal(f.row().result, undefined)
+    assert.deepEqual(delivered, [])
+    mail.push({ ...sessionMail, payload: JSON.stringify(sessionMail.payload), body })
+    bind()
+    await f.inbox.tick()
+    await until(() => f.row().status === 'answered')
+    await f.inbox.tick()
+    await until(() => !!f.row().deliveredAt)
+    assert.deepEqual(delivered, ['【#1】\naccepted'])
+    assert.equal(reads, 2)
+  } finally { await f.cleanup() }
+})
+
+test('reliable: session format rejects stale, ambiguous, unowned or unverified Home data on every poll', async () => {
+  const f = senderFixture(() => ({ terminals: [terminal] }))
+  try {
+    const reply = () => f.inbox.homeReplies([sessionMail], 'mail')
+    let data: any = { bot: 'Entry', chats: [openHome] }
+    f.inbox.opts.run = async () => JSON.stringify(data)
+    assert.deepEqual(await reply(), [sessionMail])
+    for (const chats of [[], [openHome, { ...openHome, id: 'other' }], [openHome, openHome],
+      [{ ...openHome, closed: true }], [{ ...openHome, closed: undefined }], [{ ...openHome, home: false }],
+      [{ ...openHome, homeOf: 'other' }], [{ ...openHome, homeOf: undefined }], [{ ...openHome, id: '' }],
+      [{ ...openHome, id: 'new-home' }]]) {
+      data = { bot: 'Entry', chats }
+      assert.deepEqual(await reply(), [])
+    }
+    for (const extra of [{ bot: 'Other' }, { bot: undefined }, { truncated: true }]) {
+      data = { bot: 'Entry', chats: [openHome], ...extra }
+      assert.deepEqual(await reply(), [])
+    }
+    f.inbox.opts.run = async () => { throw new Error('timeout') }
+    assert.deepEqual(await reply(), [])
+    assert.ok(f.logs.includes('homeIdentity'))
+    f.store.saveConfig({ ...config, dispatcher: { ...config.dispatcher, homeSessionId: 'pinned' } })
+    await f.restart()
+    f.inbox.opts.run = async () => JSON.stringify({ bot: 'Entry', chats: [openHome] })
+    assert.deepEqual(await reply(), [])
+    f.store.saveConfig({ ...config, dispatcher: { ...config.dispatcher, homeSessionId: 'stage-home' } })
+    assert.deepEqual(await reply(), [])
+    await f.restart()
+    f.inbox.opts.run = async () => JSON.stringify({ bot: 'Entry', chats: [openHome] })
+    assert.deepEqual(await reply(), [sessionMail])
+  } finally { await f.cleanup() }
+})
+
+test('reliable: session replies require both IDs, botAnswer and recipient, legacy bot and omitted sources remain valid', async () => {
+  const f = senderFixture(() => ({ terminals: [terminal] }))
+  try {
+    const p = sessionMail.payload
+    f.inbox.opts.run = async () => JSON.stringify({ bot: 'Entry', chats: [openHome] })
+    const forged = [
+      { from_handle: 'orca_session_id:' }, { from_handle: 'orca_session_id:stage-home-extra' }, { from_handle: 'bot:Other' },
+      { to_handle: undefined }, { to_handle: 'term_other' }, { thread_id: 'other' }, { thread_id: undefined },
+      { id: 'mail' }, { payload: null }, { payload: '{' }, { payload: { ...p, botRequest: {} } },
+      { payload: { ...p, requestId: 'other' } }, { payload: { botAnswer: p.botAnswer } },
+      { payload: { requestId: 'mail' } }, { payload: { ...p, botAnswer: { from: 'Other' } } }
+    ].map(patch => ({ ...sessionMail, ...patch }))
+    assert.deepEqual(await f.inbox.homeReplies(forged, 'mail'), [])
+    const legacy = [{ ...sessionMail, from_handle: 'bot:Entry' }, { ...sessionMail, from_handle: undefined }]
+    let reads = 0
+    f.inbox.opts.run = async () => { reads++; throw new Error('legacy') }
+    assert.deepEqual(await f.inbox.homeReplies(legacy, 'mail'), legacy)
+    assert.equal(reads, 0)
+  } finally { await f.cleanup() }
+})
+
 test('reliable: sender timeout backs off across restart, rechecks the pinned shell and launches only once', async () => {
   const f = senderFixture(n => {
     if (n === 1) throw new Error('orca_unknown')

@@ -28,7 +28,8 @@ node --check scripts/network-read.mjs
 | terminalHandle / dispatcher.senderIncarnationId | 从已核实的专用空闲 shell 取得 handle 和 incarnationId，标题严格为 WeChat Bridge，工作区不得含终端 Agent |
 | dispatcher.enabled / reliableInbox | 均默认 false。两者均为 true 时启用可靠收件，ownerUserId 必须与绑定一致 |
 | claimMode / homeSessionId | 默认关闭。启用须绑定 Home 进程实际的 ORCA_AGENT_SESSION_ID 原值，不带地址前缀。不要根据 bot 名或 chat 标题推算 |
-| fallbackAgents | 默认空。可按序增加 codex，再加 antigravity。备用使用已授权、独立、现有的本地 fallbackWorktree 绝对路径，工作区内不得放置无关数据 |
+| fallbackAgents | 默认空。可按序增加 codex，再加 antigravity |
+| fallbackWorktree | 生产必须使用一个已授权、独立、现有的本地 Git worktree 根目录绝对路径。Codex 和 Antigravity 按顺序共用这一目录，每单收件时冻结，不得中途换目录。不能使用 bot 的 folder 工作区。工作区内不得放置无关数据 |
 | fallbackScope | 默认 read-only。authorized 还需主人逐单明确授权备用。收件时冻结可选执行者与工作区，派发和取件时复核当前权限 |
 | recoverHome / backlogKeepAlive | 均默认 false。恢复要求 claimMode，保活还要求 recoverHome |
 | timeoutMs | 领取后的等待上限，默认 1800000，范围 1 到 86400000 毫秒。超时转待核实 |
@@ -58,6 +59,12 @@ node --check scripts/network-read.mjs
 
 - **P2-1**　Orca 1.4.322 的 `orca bot chats --bot <bot> --json` 返回的 Home 对象没有 `errorCode`。45 秒健康检查无法据此提前切换。若没有其他明确失败信号，已确认投递且仍未领取的请求等到 60 秒，在队列锁内撤销旧凭据后才允许获授权的备用执行者接手。期间保留原单，迟到的 Home 不能再领取，避免丢单和双跑。结果未知或已领取时按上表进入核实流程。后续 Orca 版本提供明确错误码后再验证提前切换。
 - **P3 跟进**　每次 `/状态 <编号>` 查单也分配序号并占最近 50 条已交付历史的名额，频繁查单会挤出旧记录。首次 `worker-show` 瞬态失败把投递标为 `uncertain` 时，等待绑定的 `claim` 会提前拒绝，后续需评估如何在原领取窗口内安全等待。备用执行者须在 `fallbackWorktree` 根目录运行 `claim`，子目录会被拒绝。
+
+### Home 回信和工作区核验
+
+Orca 1.4.322 的 Home 回信可能带有 `from_handle=orca_session_id:<id>`。桥接对相关收件批次实时执行 `orca bot chats --bot <入口> --environment local --json`，要求返回同名 bot、列表完整且只有一个打开的 Home，明确 `closed=false` 和 `homeOf=owner`。会话 ID 必须完全相同，配置了 `homeSessionId` 时还须符合固定值。查询失败、归属不明或多个候选均拒绝。该格式还须同时匹配专用收件终端、`botAnswer.from`、`thread_id` 和原投递消息的 `payload.requestId`。直接回复仍需首行 `WX_FINAL <队列 requestId>` 和非空终答，领取模式仍需真实所有者提交。原有 `bot:<名称>` 和缺省来源沿用既有校验。
+
+部署前核对 `orca worktree show --worktree path:<根目录> --json` 返回的 Git 工作区 ID 以 `::<真实根路径>` 结尾，并核对实际 worker 的工作区和派发归属。1.4.322 可以用路径查到 bot folder，但在该路径上启动 worker 可能报 `selector_not_found`，且 `folder:<id>` 不满足 Git 工作区绑定要求。遇到此情况停止派发。
 
 桥接使用 `ack:<requestId>`、`reply:<requestId>`、`verify:<requestId>`，分片沿用原账本键和 client_id。遵守 iLink 冷却和原账本有效期，服务端最终去重仍需实测。执行者只按通知运行一次 claim，在指定工作区执行，交卷文件须本用户持有、0600、普通文件，提交后删除。不得在回信或审计中复制正文、取件文件或凭据。下列命令仅用于指定状态目录的本地核对。
 

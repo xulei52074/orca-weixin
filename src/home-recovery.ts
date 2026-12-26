@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { Queue } from './dispatcher'
 import type { PersistedBridgeConfig } from './state'
-import { homeMail, isRequest, payloadOf, type ReliableInbox } from './reliable-inbox'
+import { isRequest, payloadOf, type ReliableInbox } from './reliable-inbox'
 
 const DELAYS = [15_000, 30_000, 60_000, 120_000]
 const PROBE_TIMEOUT = 12_000
@@ -76,9 +76,8 @@ export class HomeRecovery {
 
   private async check(nonce: string, id: string): Promise<void> {
     const data = await this.inbox.run(['orchestration', 'inbox', '--terminal', this.inbox.sender, '--full', '--limit', '500'])
-    const rows = data.messages ?? data.delivery?.messages ?? []
-    if (rows.some((row: any) => (!row.to_handle || row.to_handle === this.inbox.sender) &&
-        homeMail(row, this.inbox.home, id) && payloadOf(row)?.botAnswer &&
+    const rows = await this.inbox.homeReplies(data.messages ?? data.delivery?.messages ?? [], id)
+    if (rows.some(row => payloadOf(row)?.botAnswer &&
         row.body?.trim() === 'WX_READY ' + nonce)) this.finish(nonce, true)
   }
 

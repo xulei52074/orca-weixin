@@ -57,11 +57,15 @@ export function payloadOf(row: any): any {
   catch { return null }
 }
 
-export function homeMail(row: any, bot: string, id: string): boolean {
+export function homeMail(row: any, bot: string, id: string, verified?: { session: string; sender: string }): boolean {
   const p = payloadOf(row)
   if (!id || row.id === id || p?.botRequest || (p?.requestId || row.thread_id) !== id ||
       (row.thread_id && row.thread_id !== id)) return false
   const source = row.from_handle
+  if (typeof source === 'string' && source.startsWith('orca_session_id:')) {
+    return !!verified && source === 'orca_session_id:' + verified.session && row.to_handle === verified.sender &&
+      p?.botAnswer?.from === bot && p.requestId === id && row.thread_id === id
+  }
   return (!source || source === 'bot:' + bot) && (!p?.botAnswer?.from || p.botAnswer.from === bot) &&
     (source === 'bot:' + bot || p?.botAnswer?.from === bot)
 }
@@ -74,6 +78,7 @@ export class ReliableInbox {
   readonly home: string
   readonly sender: string
   readonly incarnation: string
+  private readonly homeSession?: string
   readonly timeout: number
   private readonly jobs = new Map<string, Promise<void>>()
   private readonly router?: ProviderRouter
@@ -87,6 +92,7 @@ export class ReliableInbox {
     this.home = config.entryBot.trim()
     this.sender = config.terminalHandle?.trim() || ''
     this.incarnation = cfg.senderIncarnationId?.trim() || ''
+    this.homeSession = cfg.homeSessionId
     this.timeout = cfg.timeoutMs ?? 1_800_000
     if (!account.ownerUserId?.trim() || cfg.ownerUserId !== account.ownerUserId ||
         config.routingMode !== 'unified' || !this.home || !/^term_[\w-]+$/.test(this.sender) ||
@@ -313,14 +319,38 @@ export class ReliableInbox {
     } finally { this.store.deleteFile(file) }
   }
 
+  // Orca 1.4.322 can return a session address instead of a bot handle. Verify
+  // it once per matching inbox batch, never across polls or Home changes.
+  async homeReplies(rows: any[], id: string): Promise<any[]> {
+    if (!id) return []
+    let verified: { session: string; sender: string } | undefined
+    if (rows.some(row => row?.thread_id === id && row.to_handle === this.sender &&
+        typeof row.from_handle === 'string' && row.from_handle.startsWith('orca_session_id:'))) {
+      try {
+        const data = await this.run(['bot', 'chats', '--bot', this.home])
+        const homes = data.chats?.filter((c: any) => c?.home === true && c.closed !== true)
+        const current = homes?.[0]
+        const cfg = this.store.getConfig()
+        if (data.bot === this.home && !data.truncated && homes?.length === 1 && current.closed === false &&
+            current.homeOf === 'owner' && typeof current.id === 'string' && /^[\w-]{1,150}$/.test(current.id) &&
+            cfg.entryBot.trim() === this.home && cfg.dispatcher?.homeSessionId === this.homeSession &&
+            (this.homeSession === undefined || current.id === this.homeSession)) {
+          verified = { session: current.id, sender: this.sender }
+        }
+      } catch (err) { this.opts.log('homeIdentity', err) }
+    }
+    return rows.filter(row => row && (!row.to_handle || row.to_handle === this.sender) &&
+      homeMail(row, this.home, id, verified))
+  }
+
   private async inbox(t: Request): Promise<void> {
     const data = await this.run(['orchestration', 'inbox', '--terminal', this.sender, '--full', '--limit', '500'])
-    for (const row of data.messages ?? data.delivery?.messages ?? []) {
-      if ((row.to_handle && row.to_handle !== this.sender) || !homeMail(row, t.bot, t.mailId!) || typeof row.body !== 'string') continue
+    for (const row of await this.homeReplies(data.messages ?? data.delivery?.messages ?? [], t.mailId!)) {
+      if (typeof row.body !== 'string') continue
       const marker = 'WX_FINAL ' + t.requestId + '\n'
       const body = row.body.trim().replace(/\r\n/g, '\n')
       this.update(t, current => {
-        if (!['started', 'verify'].includes(current.status)) return false
+        if (!['started', 'verify'].includes(current.status) || current.mailId !== t.mailId) return false
         if (payloadOf(row)?.botAnswer && body.startsWith(marker) && body.slice(marker.length).trim()) {
           answer(current, body.slice(marker.length).trim())
           return true
