@@ -1,0 +1,344 @@
+import fs from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { withFileLockSync } from './filelock'
+import { IlinkRateLimitError } from './ilink-limit.mjs'
+import { reliableSendKey } from './send'
+import type { AccountRecord, StateStore } from './state'
+import type { DispatchOptions, DispatchTask, InboundBatchItem, Queue } from './dispatcher'
+
+const FILE = 'dispatch-queue.json'
+const ACK_AFTER = 4500 // 200 ms scheduler plus headroom for the first network attempt
+const ACTIVE = ['dispatching', 'started', 'fallback_started', 'verify']
+const FINAL = ['answered', 'failed']
+
+export interface Request extends DispatchTask {
+  reliable: true
+  requestId: string
+  receivedAt: number
+  provider: 'home' | 'codex' | 'antigravity' | 'local'
+  attempt: number
+  mailId?: string
+  progress?: string
+  result?: string
+  ackAt?: number
+  ackRetryAt?: number
+  verificationAt?: number
+}
+
+export function isRequest(t: DispatchTask): t is Request { return t.reliable === true }
+
+export function verification(t: Request): void {
+  t.status = 'verify'
+  t.hold = true
+  t.progress = '执行状态待核实，禁止自动重投'
+}
+
+export function answer(t: Request, result: string, failed = false): void {
+  t.status = failed ? 'failed' : 'answered'
+  t.result = result
+  t.reply = result
+  t.retryAt = 0
+  t.hold = false
+  t.progress = failed ? '失败' : '已完成'
+}
+
+function statusText(t?: Request): string {
+  if (!t) return '未找到该编号，请核对编号或查看近期记录。'
+  return [t.prefix + ' ' + t.question.replace(/\s+/g, ' ').slice(0, 80),
+    '执行方 ' + t.provider, '进度 ' + (t.progress || '已收件，等待派发'),
+    '结果 ' + (t.result?.slice(0, 1000) || '暂无')].join('\n')
+}
+
+export function payloadOf(row: any): any {
+  try { return typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload }
+  catch { return null }
+}
+
+export function homeMail(row: any, bot: string, id: string): boolean {
+  const p = payloadOf(row)
+  if (!id || row.id === id || p?.botRequest || (p?.requestId || row.thread_id) !== id ||
+      (row.thread_id && row.thread_id !== id)) return false
+  const source = row.from_handle
+  return (!source || source === 'bot:' + bot) && (!p?.botAnswer?.from || p.botAnswer.from === bot) &&
+    (source === 'bot:' + bot || p?.botAnswer?.from === bot)
+}
+
+// One queue, one serial Home lane. Re-read inside each short transaction: the
+// listener never holds a lock across Orca, iLink or the executor's work.
+export class ReliableInbox {
+  readonly enabled = true
+  readonly reliable = true
+  readonly home: string
+  readonly sender: string
+  readonly timeout: number
+  private readonly jobs = new Map<string, Promise<void>>()
+  private nextInbox = 0
+  private stopped = false
+
+  constructor(readonly store: StateStore, private readonly account: AccountRecord,
+    readonly opts: DispatchOptions, prior: Queue | null) {
+    const config = store.getConfig()
+    const cfg = config.dispatcher!
+    this.home = config.entryBot.trim()
+    this.sender = config.terminalHandle?.trim() || ''
+    this.timeout = cfg.timeoutMs ?? 1_800_000
+    if (!account.ownerUserId?.trim() || cfg.ownerUserId !== account.ownerUserId ||
+        config.routingMode !== 'unified' || !this.home || !/^term_[\w-]+$/.test(this.sender) ||
+        !Number.isSafeInteger(this.timeout) || this.timeout < 1 || this.timeout > 86_400_000) {
+      throw new Error('可靠收件需要绑定 ownerUserId、unified、固定入口和专用 terminalHandle')
+    }
+    if (Object.keys(store.getPendingReqs()).length) throw new Error('请先排空旧 pending')
+    this.transaction(q => {
+      if (q.tasks.some(t => !isRequest(t) && (t.hold || !t.deliveredAt || t.reply))) {
+        throw new Error('请先排空旧调度队列')
+      }
+      for (const t of q.tasks.filter(isRequest)) {
+        if (t.status === 'dispatching') verification(t)
+      }
+      const held = q.tasks.filter(isRequest).find(t => t.hold && t.id === cfg.releaseTaskId)
+      if (held) answer(held, '已人工核实并结束，不再自动重投。', true)
+      return true
+    }, prior === null)
+  }
+
+  private read(create = false): Queue {
+    const fp = this.store.filePath(FILE)
+    const q: Queue = create && !fs.existsSync(fp)
+      ? { version: 1, owner: this.account.ownerUserId, account: this.account.accountId, sequence: 0,
+          revision: 0, tasks: [], pauseUntil: 0, pauseReason: '', quotaErrors: 0 }
+      : JSON.parse(fs.readFileSync(fp, 'utf8'))
+    const current = this.store.getAccount()
+    const config = this.store.getConfig()
+    if (!current?.botToken || current.ownerUserId !== this.account.ownerUserId ||
+        current.accountId !== this.account.accountId || q.account !== current.accountId || q.owner !== current.ownerUserId ||
+        config.dispatcher?.ownerUserId !== q.owner || !config.dispatcher.enabled || !config.dispatcher.reliableInbox ||
+        config.routingMode !== 'unified' || config.entryBot.trim() !== this.home || config.terminalHandle?.trim() !== this.sender ||
+        q.version !== 1 || !Number.isSafeInteger(q.sequence) || !Number.isSafeInteger(q.revision) ||
+        !Array.isArray(q.tasks) || new Set(q.tasks.map(t => t.id)).size !== q.tasks.length ||
+        q.tasks.some(t => !Number.isSafeInteger(t.id) || t.id < 1 || t.id > q.sequence || !t.items?.length || !t.prefix ||
+          (isRequest(t) && (!t.requestId || !Number.isSafeInteger(t.receivedAt) || !Number.isSafeInteger(t.attempt) ||
+            !['received', ...ACTIVE, ...FINAL].includes(t.status) || t.bot !== this.home ||
+            (ACTIVE.includes(t.status) && (!t.orcaRetryReqId || !t.deadline || t.sender !== this.sender)) ||
+            (FINAL.includes(t.status) && !t.result))))) {
+      throw new Error('可靠队列、配置或绑定异常，拒绝派发')
+    }
+    return q
+  }
+
+  transaction(change: (q: Queue) => boolean, create = false): boolean {
+    return withFileLockSync(this.store.filePath('dispatch-queue.lock'), () => {
+      const q = this.read(create)
+      if (!change(q)) return false
+      q.revision++
+      this.store.writeJsonSecure(FILE, q)
+      return true
+    }, { timeoutMs: 250, staleMs: Infinity })
+  }
+
+  update(ticket: Request, change: (t: Request) => boolean): boolean {
+    return this.transaction(q => {
+      const t = q.tasks.filter(isRequest).find(x => x.requestId === ticket.requestId)
+      if (!t || t.attempt !== ticket.attempt || t.deliveredAt) return false
+      return change(t)
+    })
+  }
+
+  get tasks(): readonly DispatchTask[] { return this.read().tasks }
+  get activeCount(): number { return this.tasks.filter(isRequest).filter(t => !t.deliveredAt).length }
+  summary(): string {
+    const q = this.read()
+    const held = q.tasks.find(t => t.hold)
+    return ' 可靠收件，未完成 ' + q.tasks.filter(t => !t.deliveredAt).length +
+      (held ? '，待核实 #' + held.id : '') + (q.pauseReason ? '，' + q.pauseReason : '')
+  }
+  flushWindow(): void { /* One inbound id is one independently acknowledged request. */ }
+  enqueue(_bot: string, _explicit: boolean, item: InboundBatchItem, _window: number, now = Date.now()): void {
+    this.receive(item, false, now)
+  }
+
+  receive(item: InboundBatchItem, stop: boolean, now = Date.now()): void {
+    if (!item.msgId) throw new Error('missing_message_id')
+    this.transaction(q => {
+      if (q.tasks.some(t => t.items.some(i => i.msgId === item.msgId))) return false
+      const query = /^\/状态\s+#?([1-9]\d*)$/.exec(item.text.trim())
+      const local = query || stop || /^\/(agents?|bots|use|状态)(\s|$)/i.test(item.text.trim())
+      if (!local && q.tasks.filter(t => !t.deliveredAt).length >= 100) throw new Error('queue_full')
+      const id = ++q.sequence
+      const t: Request = { id, reliable: true, requestId: randomUUID(), receivedAt: now, readyAt: now,
+        status: 'received', provider: local ? 'local' : 'home', attempt: 0, bot: this.home,
+        prefix: '【#' + id + '】', readOnly: false, explicit: false, question: item.text || '微信附件', items: [item] }
+      if (query) answer(t, statusText(q.tasks.filter(isRequest).find(x => x.id === Number(query[1]))))
+      else if (local) answer(t, '可靠模式固定由 Home 串行处理。使用 /状态 128 查单，不会中断其他会话。')
+      q.tasks.push(t)
+      return true
+    })
+  }
+
+  run(args: string[], timeoutMs = 8000): Promise<any> {
+    return this.opts.run([...args, '--environment', 'local', '--json'], { timeoutMs }).then(raw => {
+      const json = JSON.parse(raw)
+      if (json.ok === false) throw new Error('orca_error')
+      return json.result ?? json
+    })
+  }
+
+  async dedicatedSender(): Promise<void> {
+    const rows = (await this.run(['terminal', 'list'])).terminals
+    const matches = rows?.filter((s: any) => s.handle === this.sender)
+    const s = matches?.[0]
+    if (matches?.length !== 1 || s.title !== 'WeChat Bridge' || s.connected !== true ||
+        s.orphaned || s.agent || s.agentId || s.dispatchId || s.taskId || s.busy || s.activeTask) {
+      throw new Error('sender_unavailable')
+    }
+  }
+
+  private async launch(t: Request): Promise<void> {
+    try { await this.dedicatedSender() }
+    catch {
+      this.update(t, row => {
+        if (row.status !== 'received') return false
+        answer(row, '专用桥接终端不可用，未派发。', true)
+        return true
+      })
+      return
+    }
+    if (this.paused() || this.stopped) return
+    const now = Date.now()
+    const retry = randomUUID()
+    if (!this.transaction(q => {
+      if (q.tasks.some(x => ACTIVE.includes(x.status))) return false
+      const next = q.tasks.filter(isRequest).find(x => x.status === 'received')
+      if (next?.requestId !== t.requestId) return false
+      next.status = 'dispatching'
+      next.progress = '正在投递'
+      next.attempt = 1
+      next.sender = this.sender
+      next.startedAt = now
+      next.deadline = now + this.timeout
+      next.orcaRetryReqId = retry
+      return true
+    })) return
+    const current = { ...t, attempt: 1 }
+    const file = 'dispatcher-' + retry + '.txt'
+    const item = t.items[0]
+    const prompt = ['只通过 orca orchestration reply --id <本消息id> 交卷，禁止直接发送微信或转发给未授权模型。',
+      '终答首行必须为 WX_FINAL ' + t.requestId + '，第二行起为完整答案。普通进度不算完成。遵守原有审批。',
+      item.quoteSummary, ...item.downloaded.map(d => '附件 ' + d.path),
+      ...item.failedMedia.map(m => '附件下载失败 ' + m.label), t.question].filter(Boolean).join('\n')
+    try {
+      fs.writeFileSync(this.store.filePath(file), prompt, { mode: 0o600, flag: 'wx' })
+      const result = await this.run(['orchestration', 'send', '--from', this.sender, '--to', 'bot:' + this.home,
+        '--type', 'question', '--subject', 'WX #' + t.id, '--body-file', this.store.filePath(file),
+        '--retry-request', retry], 15_000)
+      if (!result.messageId || typeof result.messageId !== 'string') throw new Error('invalid_receipt')
+      this.update(current, row => {
+        if (row.status !== 'dispatching') return false
+        row.mailId = result.messageId
+        row.status = 'started'
+        row.progress = 'Home 已接收'
+        return true
+      })
+    } catch {
+      // Without a claim barrier even a missing receipt may mean Home has the body.
+      this.update(current, row => { verification(row); return true })
+    } finally { this.store.deleteFile(file) }
+  }
+
+  private async inbox(t: Request): Promise<void> {
+    const data = await this.run(['orchestration', 'inbox', '--terminal', this.sender, '--full', '--limit', '500'])
+    for (const row of data.messages ?? data.delivery?.messages ?? []) {
+      if (!homeMail(row, t.bot, t.mailId!) || typeof row.body !== 'string') continue
+      const marker = 'WX_FINAL ' + t.requestId + '\n'
+      const body = row.body.trim().replace(/\r\n/g, '\n')
+      this.update(t, current => {
+        if (!['started', 'verify'].includes(current.status)) return false
+        if (payloadOf(row)?.botAnswer && body.startsWith(marker) && body.slice(marker.length).trim()) {
+          answer(current, body.slice(marker.length).trim())
+          return true
+        }
+        if (row.type === 'status' && current.status !== 'verify' && current.progress !== 'Home 处理中') {
+          current.progress = 'Home 处理中'
+          return true
+        }
+        return false
+      })
+    }
+  }
+
+  private async deliver(t: Request): Promise<void> {
+    const now = Date.now()
+    const kind = t.reply ? 'reply' : t.status === 'verify' ? 'verify' : 'ack'
+    if (kind === 'ack' ? t.ackAt || now < t.receivedAt + ACK_AFTER || now < (t.ackRetryAt ?? 0)
+      : now < (t.retryAt ?? 0) || (kind === 'verify' && t.verificationAt)) return
+    const text = kind === 'reply' ? t.reply! : kind === 'verify' ? '执行状态待核实，未自动重投。'
+      : '已收到，正在处理。发送 /状态 ' + t.id + ' 可查进度。'
+    try {
+      await this.opts.send(t.prefix + '\n' + text, reliableSendKey(kind, t.requestId))
+    } catch (err) {
+      this.opts.log('reliableSend', err)
+      this.update(t, row => {
+        const retry = err instanceof IlinkRateLimitError ? err.retryAt : Date.now() + 3000
+        if (kind === 'ack') row.ackRetryAt = retry
+        else row.retryAt = retry
+        return true
+      })
+      return
+    }
+    this.transaction(q => {
+      const row = q.tasks.filter(isRequest).find(x => x.requestId === t.requestId)
+      if (!row || row.deliveredAt) return false
+      if (kind === 'ack') row.ackAt = Date.now()
+      else if (kind === 'verify') row.verificationAt = Date.now()
+      else {
+        row.deliveredAt = Date.now()
+        delete row.reply
+        const drop = new Set(q.tasks.filter(x => x.deliveredAt && !x.hold).slice(0, -50))
+        q.tasks = q.tasks.filter(x => !drop.has(x))
+      }
+      return true
+    })
+  }
+
+  private background(key: string, work: () => Promise<void>): void {
+    if (this.jobs.has(key)) return
+    this.jobs.set(key, work().catch(err => this.opts.log('reliableJob', err)).finally(() => this.jobs.delete(key)))
+  }
+
+  paused(): boolean {
+    return fs.existsSync(this.store.filePath('dispatcher-paused')) || !!this.opts.check?.(this.store.dir)
+  }
+
+  async pump(): Promise<void> {
+    if (this.stopped) return
+    const tasks = this.tasks.filter(isRequest)
+    const next = tasks.find(t => t.status === 'received')
+    if (next && !tasks.some(t => ACTIVE.includes(t.status)) && !this.paused()) {
+      this.background('launch', () => this.launch(next))
+    }
+  }
+
+  async tick(): Promise<void> {
+    const now = Date.now()
+    for (const t of this.tasks.filter(isRequest)) {
+      if (t.deliveredAt) continue
+      if (['dispatching', 'started'].includes(t.status) && now >= t.deadline!) {
+        this.update(t, row => {
+          if (!['dispatching', 'started'].includes(row.status)) return false
+          verification(row)
+          return true
+        })
+      }
+      if (t.mailId && !t.reply && now >= this.nextInbox) {
+        this.nextInbox = now + 1000
+        this.background('inbox', () => this.inbox(t))
+      }
+      this.background('send:' + t.id, () => this.deliver(t))
+    }
+    if (this.stopped) await Promise.all(this.jobs.values())
+  }
+
+  async idle(): Promise<void> {
+    this.stopped = true
+    await Promise.all(this.jobs.values())
+  }
+}

@@ -15,7 +15,13 @@ export interface AccountRecord {
 
 export interface PersistedBridgeConfig extends BridgeConfigView {
   terminalHandle?: string
-  dispatcher?: { enabled: boolean; ownerUserId?: string; timeoutMs?: number; releaseTaskId?: number }
+  dispatcher?: {
+    enabled: boolean
+    ownerUserId?: string
+    timeoutMs?: number
+    releaseTaskId?: number
+    reliableInbox?: boolean
+  }
   /** Quiet window (ms) used to merge a burst of owner messages. */
   coalesceWindowMs?: number
   /** How long poll failures must persist before alerting the owner. */
@@ -192,8 +198,17 @@ export class StateStore {
     this.ensureDirs()
     const fp = this.filePath(name)
     const tmp = `${fp}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: 'utf-8', mode: 0o600 })
-    fs.renameSync(tmp, fp)
+    try {
+      const fd = fs.openSync(tmp, 'wx', 0o600)
+      try {
+        fs.writeFileSync(fd, JSON.stringify(data, null, 2))
+        if (['dispatch-queue.json', 'sync-buf.json', 'seen-ids.json', 'send-ledger.json'].includes(name)) fs.fsyncSync(fd)
+      } finally { fs.closeSync(fd) }
+      fs.renameSync(tmp, fp)
+    } catch (err) {
+      try { fs.unlinkSync(tmp) } catch {}
+      throw err
+    }
     try {
       fs.chmodSync(fp, 0o600)
     } catch {}
@@ -503,7 +518,10 @@ export class StateStore {
       if (entry.error && !/^SEND_TEXT_(EMPTY|LOOKS_LIKE_FLAG)$/.test(entry.error)) {
         entry = { ...entry, error: 'send_failed' }
       }
-      fs.appendFileSync(fp, `${JSON.stringify(entry)}\n`, { encoding: 'utf-8', mode: 0o600 })
+      const audit = this.getConfig().dispatcher?.reliableInbox
+        ? { ts: entry.ts, direction: entry.direction, result: entry.result, elapsed_ms: entry.elapsed_ms, error: entry.error }
+        : entry
+      fs.appendFileSync(fp, `${JSON.stringify(audit)}\n`, { encoding: 'utf-8', mode: 0o600 })
       try {
         fs.chmodSync(fp, 0o600)
       } catch {}

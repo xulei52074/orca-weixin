@@ -225,8 +225,14 @@ interface InboundBatch {
 
 const defaultAsyncOrca: AsyncOrca = (args, opts) => new Promise((resolve, reject) => {
   const orcaBin = resolveOrcaBin()
+  const env = buildOrcaEnv({ orcaBin })
+  if (args.includes('--environment')) {
+    // Never inherit an agent's current run, terminal or remote pairing.
+    for (const k of ['ORCA_TERMINAL_HANDLE', 'ORCA_AGENT_SESSION_ID', 'ORCA_AGENT_SESSION_SPAWN_TOKEN',
+      'ORCA_PAIRING_CODE', 'ORCA_ENVIRONMENT', 'ORCA_REMOTE_PAIRING']) delete env[k]
+  }
   execFile(orcaBin, args, {
-    env: buildOrcaEnv({ orcaBin }), encoding: 'utf8', timeout: opts?.timeoutMs ?? 8_000,
+    env, encoding: 'utf8', timeout: opts?.timeoutMs ?? 8_000,
     maxBuffer: 8 * 1024 * 1024
   }, (error, stdout, stderr) => {
     if (error) reject(new Error(/quota|rate.?limit|429|额度|配额/i.test(stderr + stdout) ? 'quota' : 'Orca CLI error'))
@@ -389,7 +395,7 @@ export class WeixinBridgeService {
   private updatesTask: Promise<void> | null = null
   private forwarderTask: Promise<void> | null = null
   private stopPromise: Promise<WeixinSnapshot> | null = null
-  private dispatcher: Dispatcher | null = null
+  private dispatcher: ReturnType<typeof Dispatcher.open> = null
   private readonly resourceCheck?: (dir: string) => string
   private pendingReqs = new Map<string, PendingReqMeta>()
   private lastLongTaskCheckAt = 0
@@ -987,6 +993,14 @@ export class WeixinBridgeService {
     for (const [reqId, meta] of this.pendingReqs.entries()) {
       if (!delivered[reqId]) merged.set(reqId, meta)
     }
+    if (this.reliable) {
+      for (const t of this.reliable.tasks) {
+        if (t.reliable && !t.deliveredAt && t.requestId) merged.set(t.requestId, {
+          botName: t.bot, explicit: false, fromUserId: this.store.getAccount()?.ownerUserId ?? '',
+          createdAt: t.readyAt, summary: '#' + t.id + ' ' + t.status
+        })
+      }
+    }
     return [...merged.entries()]
       .map(([requestId, meta]) => ({ requestId, ...meta }))
       .sort((a, b) => a.createdAt - b.createdAt)
@@ -1196,12 +1210,13 @@ export class WeixinBridgeService {
       if (!account.ownerUserId?.trim()) throw new Error('缺少绑定 ownerUserId，拒绝自动认主，请核实绑定。')
       this.dispatcher = Dispatcher.open(this.store, account, {
         run: this.asyncOrca,
+        cliPath: this.cliPath,
         check: this.resourceCheck,
         log: (event, err) => this.writeErrorLog(event, err),
         send: async (text, key) => {
           const to = account.ownerUserId
           await this.sendWeixinText(account, {
-            to, text, key, contextToken: this.store.getContextTokens()[to], direction: 'reply'
+            to, text, key, contextToken: this.store.getContextTokens()[to], direction: key.startsWith('ack:') ? 'ack' : 'reply'
           })
         }
       })
@@ -1211,7 +1226,7 @@ export class WeixinBridgeService {
       return this.emit()
     }
     this.tokenExpired = false
-    await this.refreshBots()
+    if (!this.reliable) await this.refreshBots()
 
     // Reload any pending replies persisted before a stop or same-binding upgrade.
     this.pendingReqs.clear()
@@ -1221,7 +1236,7 @@ export class WeixinBridgeService {
 
     const baseUrl = account.baseUrl || DEFAULT_BASE_URL
     await notifyStart({ baseUrl, token: account.botToken, fetchFn: this.fetchFn }).catch((err) => {
-      this.log(`notifyStart warning: ${String(err)}`)
+      this.log(this.reliable ? 'notifyStart failed' : `notifyStart warning: ${String(err)}`)
     })
 
     const updatesAbort = new AbortController()
@@ -1344,7 +1359,7 @@ export class WeixinBridgeService {
     return {
       snapshot,
       remainingPending: this.getPendingRequests(),
-      pendingReqsFile: this.store.filePath('pending-reqs.json')
+      pendingReqsFile: this.store.filePath(this.reliable ? 'dispatch-queue.json' : 'pending-reqs.json')
     }
   }
 
@@ -2012,6 +2027,7 @@ export class WeixinBridgeService {
       failures >= 3 ? this.pollRetryMaxDelayMs : this.pollRetryBaseDelayMs
 
     const recordFailure = async (errMsg: string, err?: unknown): Promise<void> => {
+      if (this.reliable) errMsg = 'poll_failed'
       consecutiveFailures += 1
       const now = Date.now()
       const state = this.readAlertState()
@@ -2175,6 +2191,8 @@ export class WeixinBridgeService {
             msg.message_id ||
             msg.item_list?.find((i) => i.msg_id)?.msg_id ||
             `${msg.seq}-${msg.create_time_ms}`
+          if (this.reliable && !msg.message_id && !msg.item_list?.some(i => i.msg_id) &&
+              (msg.seq == null || !msg.create_time_ms)) throw new Error('missing_message_id')
           if (msgId && (seenSet.has(msgId) || batchSeen.has(msgId))) continue
           if (msgId) {
             batchSeen.add(msgId)
@@ -2229,6 +2247,10 @@ export class WeixinBridgeService {
     }
   }
 
+  private get reliable() {
+    return this.dispatcher && 'reliable' in this.dispatcher ? this.dispatcher : null
+  }
+
   private async handleIncomingMessage(
     account: AccountRecord,
     msg: WeixinMessage,
@@ -2256,7 +2278,7 @@ export class WeixinBridgeService {
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err)
         failedMedia.push({ label, error })
-        this.log(`Media download failed (${label}): ${error}`)
+        if (!this.reliable) this.log(`Media download failed (${label}): ${error}`)
         this.writeErrorLog('mediaDownload', err, { msgId, item: label })
       }
     }
@@ -2264,6 +2286,15 @@ export class WeixinBridgeService {
     this.cacheInboundQuote(msg, msgId, text, downloaded)
     if (!text && downloaded.length === 0 && failedMedia.length === 0) return
 
+    if (this.reliable) {
+      // Persist before any bot lookup, typing call or local command reply. Reliable
+      // mode pins Home and never lets a routing hint widen the recipient list.
+      this.reliable.receive({
+        msgId, createdAt: msg.create_time_ms || Date.now(), text, quoteSummary, downloaded,
+        failedMedia: failedMedia.map(m => ({ label: m.label, error: 'download_failed' }))
+      }, this.isStopCommand(text))
+      return
+    }
     await this.refreshBots()
     const cfg = this.store.getConfig()
     if (this.isStopCommand(text)) {
@@ -2585,7 +2616,7 @@ export class WeixinBridgeService {
     while (!signal.aborted && this.running) {
       await this.pollOrcaInboxOnce(account)
       await this.checkLongTaskNotices(account).catch((err) => this.writeErrorLog('longTaskNotice', err))
-      await sleep(1500, signal)
+      await sleep(this.reliable ? 200 : 1500, signal)
     }
   }
 }

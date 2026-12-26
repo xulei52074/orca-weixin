@@ -618,6 +618,10 @@ function mediaDescriptorForPath(filePath) {
 }
 
 async function cmdSend(args) {
+  const policy = readJsonStrict(CONFIG_FILE);
+  if ((policy.exists && !policy.ok) || policy.value?.dispatcher?.reliableInbox) {
+    throw new Error("BRIDGE_ONLY: direct sends disabled");
+  }
   // Serialize an entire response, not just individual chunks, with the bridge.
   if (!args.includes("--req")) return sendArgs(args);
   return withFileLock(path.join(STATE_DIR, "dispatch-reply.lock"), () => sendArgs(args));
@@ -663,6 +667,7 @@ async function sendArgs(args) {
   if (reqId && !task && readJson(CONFIG_FILE, {}).dispatcher?.enabled) {
     throw new Error("Unknown dispatcher request, refusing unprefixed fallback");
   }
+  if (task?.reliable) throw new Error("BRIDGE_ONLY");
   if (task) {
     if (queue.owner !== account.ownerUserId || queue.account !== account.accountId || to !== queue.owner ||
         explicitKey || files.length || !task.prefix || !text.trim()) {

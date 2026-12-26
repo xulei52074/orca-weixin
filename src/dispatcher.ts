@@ -1,3 +1,4 @@
+import { ReliableInbox } from './reliable-inbox'
 import { randomUUID } from 'node:crypto'
 import { withFileLock, withFileLockSync } from './filelock'
 import { IlinkRateLimitError } from './ilink-limit.mjs'
@@ -37,7 +38,8 @@ export interface DispatchTask {
   requestId?: string
   startedAt?: number
   deadline?: number
-  status: 'queued' | 'dispatching' | 'running' | 'answered' | 'late_watch' | 'late_replied' | 'failed'
+  reliable?: boolean
+  status: 'received' | 'started' | 'fallback_started' | 'verify' | 'queued' | 'dispatching' | 'running' | 'answered' | 'late_watch' | 'late_replied' | 'failed'
   reply?: string
   deliveredAt?: number
   retryAt?: number
@@ -45,7 +47,7 @@ export interface DispatchTask {
   hold?: boolean
 }
 
-interface Queue {
+export interface Queue {
   version: 1
   owner: string
   account: string
@@ -59,7 +61,8 @@ interface Queue {
 
 export type AsyncOrca = (args: string[], opts?: { timeoutMs?: number }) => Promise<string>
 
-interface Options {
+export interface DispatchOptions {
+  cliPath?: string
   run: AsyncOrca
   send: (text: string, key: string) => Promise<void>
   log: (event: string, err: unknown) => void
@@ -140,11 +143,19 @@ export class Dispatcher {
   private broken = false
   private pumping?: Promise<void>
 
-  static open(store: StateStore, account: AccountRecord, opts: Options): Dispatcher | null {
+  static open(store: StateStore, account: AccountRecord, opts: DispatchOptions): Dispatcher | ReliableInbox | null {
     const cfg = read<Partial<PersistedBridgeConfig>>(store, 'config.json', {}).dispatcher ?? { enabled: false }
     if (typeof cfg.enabled !== 'boolean') throw new Error('dispatcher.enabled 配置无效')
+    if (cfg.reliableInbox !== undefined && typeof cfg.reliableInbox !== 'boolean') throw new Error('reliableInbox 配置无效')
+    const prior = read<Queue | null>(store, FILE, null)
+    if (cfg.reliableInbox) {
+      if (!cfg.enabled) throw new Error('reliableInbox 需要启用 dispatcher')
+      return new ReliableInbox(store, account, { ...opts, check: opts.check ?? resourcePressure }, prior)
+    }
+    if (prior?.tasks.some(t => t.reliable && (!t.deliveredAt || t.hold))) {
+      throw new Error('可靠队列未排空，请先核实所有权并恢复可靠模式')
+    }
     if (!cfg.enabled) {
-      const prior = read<Queue | null>(store, FILE, null)
       if (!prior?.tasks.some(t => t.hold || busy(t) || t.reply || t.status === 'late_watch')) return null
       if (prior.tasks.some(t => (!t.readOnly && busy(t)) || (t.hold && t.id !== cfg.releaseTaskId))) {
         throw new Error('回退前请核实未完成写任务')
@@ -161,7 +172,7 @@ export class Dispatcher {
   }
 
   private constructor(private readonly store: StateStore, account: AccountRecord,
-    private readonly opts: Options, readonly enabled: boolean, timeout: number, releaseTaskId?: number) {
+    private readonly opts: DispatchOptions, readonly enabled: boolean, timeout: number, releaseTaskId?: number) {
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > DAY) throw new Error('dispatcher timeoutMs 无效')
     this.timeout = timeout
     this.queue = read<Queue>(store, FILE, {
@@ -181,7 +192,7 @@ export class Dispatcher {
     for (const t of q.tasks) {
       if (t.hold && t.id === releaseTaskId) t.hold = false
       if (t.status === 'dispatching' || t.status === 'late_watch') t.checkAt = 0
-      if (t.requestId && !t.deliveredAt) this.track(t)
+      if (!t.reliable && t.requestId && !t.deliveredAt) this.track(t)
     }
     this.save()
   }

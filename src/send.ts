@@ -15,6 +15,11 @@ import {
   type StateStore
 } from './state'
 
+/** A logical request keeps the same id across provider attempts and chunk retries. */
+export function reliableSendKey(kind: 'ack' | 'reply' | 'verify', requestId: string): string {
+  return kind + ':' + requestId
+}
+
 export class SendRefusedError extends Error {
   readonly reason: string
   constructor(reason: string, message = reason) {
@@ -224,7 +229,7 @@ async function sendOneTextChunk(
       })
       // The message already reached WeChat; never fail the send because a local
       // ledger write failed (the next retry reuses this client_id via the intent).
-      process.stderr.write(`[orca-weixin] warning: send-ledger mark sent failed: ${errorText(err)}\n`)
+      process.stderr.write('[orca-weixin] warning: send-ledger mark sent failed\n')
     }
     store.appendSendAudit({
       ts: Date.now(),
