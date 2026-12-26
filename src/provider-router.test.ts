@@ -157,6 +157,36 @@ function fixture() {
   return f
 }
 
+test('claim: incomplete agent list blocks launch and a fresh ack backoff survives sender validation', async () => {
+  const f = fixture(), d = f.open()
+  try {
+    const run = d.opts.run
+    let checks = 0, retryAt = 0
+    d.opts.send = async () => { throw new Error('offline') }
+    d.opts.run = async (args, opts) => {
+      if (args[0] === 'agent') {
+        if (++checks === 1) return JSON.stringify({ agents: [], truncated: true })
+        // A second ack fails after pump read the expired retry, but before start takes the lock.
+        await d.tick()
+        await until(() => f.row().ackRetryAt! > Date.now())
+        retryAt = f.row().ackRetryAt!
+      }
+      return run(args, opts)
+    }
+    d.receive(f.item(), false, Date.now() - 5000)
+    await d.pump()
+    await until(() => !!f.row().senderRetry)
+    assert.deepEqual(f.starts, [])
+    assert.ok(f.errors.includes('senderListTruncated'))
+    d.update(f.row(), row => { row.senderRetry!.at = Date.now(); row.ackRetryAt = 1; return true })
+    await d.pump()
+    await until(() => !!f.row().mailId)
+    assert.deepEqual(f.starts, ['home'])
+    assert.equal(f.row().ackRetryAt, retryAt)
+    assert.equal(f.row().senderRetry, undefined)
+  } finally { await f.cleanup(d) }
+})
+
 test('claim: 8 competing CLI processes, one body, identity and one-shot submit with explicit completion', async () => {
   const f = fixture(), d = f.open()
   try {

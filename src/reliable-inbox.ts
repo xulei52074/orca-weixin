@@ -9,6 +9,7 @@ import type { DispatchOptions, DispatchTask, InboundBatchItem, Queue } from './d
 
 const FILE = 'dispatch-queue.json'
 const ACK_AFTER = 4500 // 200 ms scheduler plus headroom for the first network attempt
+const SENDER_BACKOFF = [500, 1500]
 const ACTIVE = ['dispatching', 'started', 'fallback_started', 'verify']
 const FINAL = ['answered', 'failed']
 
@@ -18,6 +19,7 @@ export interface Request extends DispatchTask, Grant {
   receivedAt: number
   provider: 'home' | 'codex' | 'antigravity' | 'local'
   attempt: number
+  senderRetry?: { count: number; at: number }
   mailId?: string
   progress?: string
   result?: string
@@ -145,6 +147,8 @@ export class ReliableInbox {
         q.tasks.filter(t => ACTIVE.includes(t.status)).length > 1 ||
         q.tasks.some(t => !Number.isSafeInteger(t.id) || t.id < 1 || t.id > q.sequence || !t.items?.length || !t.prefix ||
           (isRequest(t) && (!t.requestId || !Number.isSafeInteger(t.receivedAt) || !Number.isSafeInteger(t.attempt) ||
+            (t.senderRetry && (!Number.isSafeInteger(t.senderRetry.at) || !Number.isInteger(t.senderRetry.count) ||
+              t.senderRetry.count < 1 || t.senderRetry.count > SENDER_BACKOFF.length)) ||
             !['received', ...ACTIVE, ...FINAL].includes(t.status) || (!t.deliveredAt && t.bot !== this.home) ||
             (t.deliveredAt && !FINAL.includes(t.status)) || (t.hold && t.status !== 'verify') ||
             (t.status === 'received' && (t.claimedAt || t.ticketHash || t.result || t.reply)) ||
@@ -222,8 +226,10 @@ export class ReliableInbox {
   }
 
   async dedicatedSender(): Promise<void> {
-    const rows = (await this.run(['terminal', 'list'])).terminals
-    const matches = rows?.filter((s: any) => s.handle === this.sender)
+    const deadline = Date.now() + 8000
+    const list = await this.run(['terminal', 'list', '--limit', '500'])
+    if (list.truncated || !Array.isArray(list.terminals)) throw new Error('sender_list_incomplete')
+    const matches = list.terminals.filter((s: any) => s.handle === this.sender)
     const s = matches?.[0]
     if (matches?.length !== 1 || s.title !== 'WeChat Bridge' || s.connected !== true ||
         s.incarnationId !== this.incarnation || s.verdict !== 'live' || !s.worktreeId ||
@@ -233,18 +239,31 @@ export class ReliableInbox {
     // terminal list alone has no agent ownership field in Orca 1.4.322.
     // Require a dedicated shell workspace. Refuse even ambiguous terminal
     // agents there, without inspecting their commands or attaching to a PTY.
-    const agents = await this.run(['agent', 'list', '--worktree', 'id:' + s.worktreeId])
-    if (agents.truncated || !Array.isArray(agents.agents) ||
-        agents.agents.some((a: any) => a.kind !== 'chat' || a.handle === this.sender || a.terminalHandle === this.sender)) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw new Error('sender_timeout')
+    const agents = await this.run(['agent', 'list', '--worktree', 'id:' + s.worktreeId], remaining)
+    if (agents.truncated || !Array.isArray(agents.agents)) throw new Error('sender_list_incomplete')
+    if (agents.agents.some((a: any) => a.kind !== 'chat' || a.handle === this.sender || a.terminalHandle === this.sender)) {
       throw new Error('sender_busy')
     }
   }
 
   private async launch(t: Request): Promise<void> {
     try { await this.dedicatedSender() }
-    catch {
+    catch (err) {
+      // Only replay the read-only preflight. Never retry a send or worker-start.
+      const code = err instanceof Error ? err.message : ''
+      const transient = code !== 'sender_unavailable' && code !== 'sender_busy'
+      if (transient) this.opts.log(code === 'sender_list_incomplete' ? 'senderListTruncated' : 'senderCheckFailed', err)
       this.update(t, row => {
         if (row.status !== 'received') return false
+        const count = row.senderRetry?.count ?? 0
+        if (transient && count < SENDER_BACKOFF.length) {
+          row.senderRetry = { count: count + 1, at: Date.now() + SENDER_BACKOFF[count] }
+          row.progress = '专用桥接终端检查未完成，等待重试'
+          return true
+        }
+        delete row.senderRetry
         answer(row, '专用桥接终端不可用，未派发。', true)
         return true
       })
@@ -258,6 +277,7 @@ export class ReliableInbox {
       if (q.tasks.some(x => ACTIVE.includes(x.status))) return false
       const next = q.tasks.filter(isRequest).find(x => x.status === 'received')
       if (next?.requestId !== t.requestId) return false
+      delete next.senderRetry
       next.status = 'dispatching'
       next.progress = '正在投递'
       next.attempt = 1
@@ -325,7 +345,10 @@ export class ReliableInbox {
       await this.opts.send(t.prefix + '\n' + text, reliableSendKey(kind, t.requestId))
     } catch (err) {
       this.opts.log('reliableSend', err)
-      this.update(t, row => {
+      // Delivery and its ledger key belong to the request across provider attempts.
+      this.transaction(q => {
+        const row = q.tasks.filter(isRequest).find(x => x.requestId === t.requestId)
+        if (!row || row.deliveredAt || (kind === 'ack' && row.ackAt)) return false
         const retry = err instanceof IlinkRateLimitError ? err.retryAt : Date.now() + 3000
         if (kind === 'ack') row.ackRetryAt = retry
         else row.retryAt = retry
@@ -361,7 +384,7 @@ export class ReliableInbox {
     if (this.stopped) return
     const tasks = this.tasks.filter(isRequest)
     const next = tasks.find(t => t.status === 'received')
-    if (next && !tasks.some(t => ACTIVE.includes(t.status)) && !this.paused()) {
+    if (next && Date.now() >= (next.senderRetry?.at ?? 0) && !tasks.some(t => ACTIVE.includes(t.status)) && !this.paused()) {
       this.background('launch:' + next.requestId + ':' + next.attempt, () => this.launch(next))
     }
   }

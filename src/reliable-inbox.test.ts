@@ -5,6 +5,7 @@ import { test, assert } from 'orca/testing'
 import { WeixinBridgeService } from './bridge'
 import { Dispatcher } from './dispatcher'
 import { ReliableInbox, type Request } from './reliable-inbox'
+import { sendTextWithLedger } from './send'
 import { StateStore } from './state'
 
 const owner = 'fixture-owner'
@@ -26,6 +27,153 @@ function msg(id: string, text: string, from = owner) {
   return { message_id: id, message_type: 1, from_user_id: from, context_token: 'private-context',
     item_list: [{ type: 1, text_item: { text } }] }
 }
+
+function senderFixture(probe: (n: number) => object, send = async (_text: string, _key: string) => {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wx-sender-'))
+  const store = new StateStore(dir)
+  store.saveAccount(account)
+  store.saveConfig(config)
+  const checks: string[][] = [], launches: string[][] = [], logs: string[] = []
+  const open = () => Dispatcher.open(store, account, {
+    check: () => '', log: event => logs.push(event), send,
+    async run(args) {
+      if (args[0] === 'terminal') return JSON.stringify({ result: probe(checks.push(args)) })
+      if (args[0] === 'agent') return JSON.stringify({ agents: [] })
+      if (args[1] === 'inbox') return JSON.stringify({ messages: [] })
+      launches.push(args)
+      return JSON.stringify({ messageId: 'mail' })
+    }
+  }) as ReliableInbox
+  let d = open()
+  d.receive({ msgId: 'msg', createdAt: 1, text: 'test', downloaded: [], failedMedia: [], quoteSummary: '' },
+    false, Date.now() - 5000)
+  return {
+    store, checks, launches, logs, get inbox() { return d }, row: () => d.tasks[0] as Request,
+    async restart() { await d.idle(); d = open() },
+    async cleanup() { await d.idle(); fs.rmSync(dir, { recursive: true, force: true }) }
+  }
+}
+
+test('reliable: sender timeout backs off across restart, rechecks the pinned shell and launches only once', async () => {
+  const f = senderFixture(n => {
+    if (n === 1) throw new Error('orca_unknown')
+    return { terminals: [terminal] }
+  })
+  try {
+    await f.inbox.pump()
+    await f.restart()
+    assert.equal(f.row().status, 'received')
+    assert.equal(f.row().attempt, 0)
+    await f.inbox.pump()
+    assert.equal(f.checks.length, 1)
+    await until(() => Date.now() >= f.row().senderRetry!.at)
+    await Promise.all([f.inbox.pump(), f.inbox.pump()])
+    await until(() => f.row().status === 'started')
+    assert.equal(f.checks.length, 2)
+    assert.equal(f.launches.length, 1)
+    assert.equal(f.launches[0][f.launches[0].indexOf('--from') + 1], terminal.handle)
+    assert.equal(f.row().attempt, 1)
+    assert.equal(f.row().senderRetry, undefined)
+  } finally { await f.cleanup() }
+})
+
+test('reliable: repeated sender timeouts exhaust the persisted budget without dispatching', async () => {
+  const f = senderFixture(() => { throw new Error('timeout') })
+  try {
+    for (const delay of [500, 1500]) {
+      const start = Date.now()
+      await f.inbox.pump()
+      await f.restart()
+      assert.equal(f.row().status, 'received')
+      assert.ok(f.row().senderRetry!.at >= start + delay)
+      f.inbox.update(f.row(), row => { row.senderRetry!.at = Date.now(); return true })
+    }
+    await f.inbox.pump()
+    await until(() => f.row().status === 'failed')
+    await f.inbox.pump()
+    assert.equal(f.checks.length, 3)
+    assert.equal(f.launches.length, 0)
+    assert.equal(f.row().attempt, 0)
+  } finally { await f.cleanup() }
+})
+
+test('reliable: truncated terminal list cannot authorize a visible match, retries a complete list', async () => {
+  const f = senderFixture(n => ({ terminals: [terminal], truncated: n === 1 }))
+  try {
+    await f.inbox.pump()
+    await f.restart()
+    assert.equal(f.row().status, 'received')
+    assert.equal(f.launches.length, 0)
+    assert.ok(f.logs.includes('senderListTruncated'))
+    assert.ok(f.checks[0].includes('--limit') && Number(f.checks[0][f.checks[0].indexOf('--limit') + 1]) >= 500)
+    f.inbox.update(f.row(), row => { row.senderRetry!.at = Date.now(); return true })
+    await f.inbox.pump()
+    await until(() => f.row().status === 'started')
+    assert.equal(f.checks.length, 2)
+    assert.equal(f.launches.length, 1)
+  } finally { await f.cleanup() }
+})
+
+test('reliable: missing, reused or occupied sender fails immediately, no alternate shell', async () => {
+  for (const bad of [[], [{ ...terminal, incarnationId: 'changed' }], [{ ...terminal, taskId: 'active' }]]) {
+    const f = senderFixture(() => ({ terminals: [...bad, { ...terminal, handle: 'term_other' }] }))
+    try {
+      await f.inbox.pump()
+      await f.restart()
+      assert.equal(f.row().status, 'failed')
+      assert.equal(f.row().senderRetry, undefined)
+      assert.equal(f.checks.length, 1)
+      assert.equal(f.launches.length, 0)
+    } finally { await f.cleanup() }
+  }
+})
+
+test('reliable: ack fails across attempt 0 to 1, persists backoff and reuses a single ledger intent', async () => {
+  let fail!: () => void
+  const pending = new Promise<void>(resolve => { fail = resolve })
+  const ids: string[] = []
+  const keys: string[] = []
+  const f = senderFixture(() => ({ terminals: [terminal] }), async (text, key) => {
+    keys.push(key)
+    await sendTextWithLedger({
+      store: f.store, baseUrl: account.baseUrl, token: account.botToken, to: owner, text, key,
+      async fetchFn(_url, init) {
+        ids.push(JSON.parse(String(init?.body)).msg.client_id)
+        if (ids.length === 1) { await pending; throw new Error('offline') }
+        return Response.json({ ret: 0 })
+      }
+    })
+  })
+  try {
+    const key = 'ack:' + f.row().requestId
+    await f.inbox.tick()
+    await until(() => ids.length === 1)
+    assert.equal(f.row().attempt, 0)
+    await f.inbox.pump()
+    await until(() => f.row().attempt === 1 && f.row().status === 'started')
+    const failedAt = Date.now()
+    fail()
+    await f.restart()
+    assert.ok(f.row().ackRetryAt! >= failedAt + 3000)
+    assert.equal(f.store.loadSendLedger()[key].status, 'intent')
+    await f.inbox.tick()
+    await f.restart()
+    assert.deepEqual(keys, [key])
+    f.inbox.update(f.row(), row => { row.ackRetryAt = 0; return true })
+    await f.inbox.tick()
+    await f.restart()
+    assert.ok(f.row().ackAt)
+    assert.equal(f.store.loadSendLedger()[key].status, 'sent')
+    // A restart after recording 'sent' but before saving ackAt cannot resend.
+    f.inbox.update(f.row(), row => { delete row.ackAt; return true })
+    await f.inbox.tick()
+    await f.restart()
+    assert.ok(f.row().ackAt)
+    assert.deepEqual(keys, [key, key, key])
+    assert.equal(ids.length, 2)
+    assert.ok(ids[0] && ids[0] === ids[1])
+  } finally { fail(); await f.cleanup() }
+})
 
 test('reliable: persisted before cursor, deduped, real 5s budget despite stalled Home, restart, status then verified final', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wx-reliable-'))

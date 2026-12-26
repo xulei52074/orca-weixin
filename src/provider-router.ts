@@ -115,7 +115,7 @@ export class ProviderRouter {
     const token = randomBytes(32).toString('hex')
     const retry = randomUUID()
     const now = Date.now()
-    const next: Request = { ...t, status: 'dispatching', attempt: t.attempt + 1, sender: this.inbox.sender,
+    const offer: Partial<Request> = { status: 'dispatching', attempt: t.attempt + 1, sender: this.inbox.sender,
       senderInstance: this.inbox.incarnation, offeredAt: now, startedAt: now, orcaRetryReqId: retry, deadline: now + this.inbox.timeout,
       progress: '等待领取', ticketHash: createHash('sha256').update(token).digest('hex'),
       identity: t.provider === 'home' ? this.policy.homeSessionId : undefined }
@@ -123,6 +123,7 @@ export class ProviderRouter {
       const row = q.tasks.filter(isRequest).find(x => x.status === 'received')
       if (!row || row.requestId !== t.requestId || row.attempt !== t.attempt || row.provider !== t.provider || row.claimedAt ||
           q.tasks.some(x => ['dispatching', 'started', 'fallback_started', 'verify'].includes(x.status))) return false
+      delete row.senderRetry
       const cfg = this.inbox.store.getConfig().dispatcher
       // A probe never takes an old task back. Select a new provider only for
       // the head of the queue, before granting its first ticket.
@@ -138,10 +139,12 @@ export class ProviderRouter {
         answer(row, '授权已变更，未派发。', true)
         return true
       }
-      Object.assign(row, next)
+      // Do not overwrite ack state committed while the sender was being checked.
+      Object.assign(row, offer)
       return true
     })) return
-    if (!this.inbox.tasks.some(x => x.orcaRetryReqId === retry)) return
+    const next = this.inbox.tasks.filter(isRequest).find(x => x.orcaRetryReqId === retry)
+    if (!next) return
     const spec = 'dispatcher-' + retry + '.txt'
     const store = this.inbox.store
     this.nextCheck = now + 15_000
