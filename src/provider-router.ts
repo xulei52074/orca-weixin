@@ -23,6 +23,7 @@ export interface Grant {
   dispatchId?: string
   workerTask?: string
   runId?: string
+  runCreated?: boolean
   healthAt?: number
   uncertain?: boolean
   revoked?: { attempt: number; provider: string; at: number; reason: string }[]
@@ -216,6 +217,7 @@ export class ProviderRouter {
       row.dispatchId = id
       row.identity = d.assigneeHandle
       row.runId = d.runId
+      row.runCreated = receipt.runCreated === true || (receipt.run?.created === true && receipt.run.id === d.runId)
       row.workerTask = d.taskId
       delete row.uncertain
       return true
@@ -245,6 +247,7 @@ export class ProviderRouter {
       delete row.identity
       delete row.mailId
       delete row.runId
+      delete row.runCreated
       delete row.workerTask
       delete row.dispatchId
       delete row.uncertain

@@ -157,6 +157,158 @@ function fixture() {
   return f
 }
 
+test('run: verified worker-start saves creation evidence, not reuse, in the reliable queue', async () => {
+  for (const created of [true, false]) {
+    const f = fixture(), d = f.open()
+    try {
+      const run = d.opts.run
+      d.opts.run = async (args, opts) => {
+        const reply = JSON.parse(await run(args, opts))
+        if (args[1] === 'worker-start' && created) reply.result.runCreated = true
+        return JSON.stringify(reply)
+      }
+      f.failures.home = 'provider_unavailable'
+      d.receive(f.item(), false)
+      await d.pump()
+      await until(() => f.row().provider === 'codex')
+      await d.pump()
+      await until(() => !!f.row().dispatchId)
+      assert.equal(f.row().runCreated, created)
+      assert.equal(f.row().senderInstance, 'pinned')
+      assert.equal(f.row().runId, 'run_fixture')
+      assert.equal(f.row().orcaRetryReqId, f.calls.find(a => a[1] === 'worker-start')!.at(-4))
+    } finally { await f.cleanup(d) }
+  }
+})
+
+// The full request-show and settled worker-show shapes differ from the
+// concise worker-start result. Keep these checks independent of the terminal inbox.
+async function runReply(issue = '') {
+  const f = fixture()
+  let d = f.open()
+  const reads: string[] = []
+  try {
+    const runId = 'run_fixture', dispatchId = 'ctx_codex', taskId = 'task_codex', identity = 'structworker_codex'
+    const now = Date.now() - 3000
+    d.receive(f.item('first'), false, now)
+    d.transaction(q => {
+      const prior = q.tasks[0] as Request
+      Object.assign(prior, { status: 'answered', provider: 'codex', attempt: 2, claimedAt: now + 10, deliveredAt: now + 100,
+        result: 'prior', sender, senderInstance: 'pinned', runId, runCreated: true, orcaRetryReqId: 'launch',
+        dispatchId, workerTask: taskId, identity })
+      if (issue === 'noRecord') q.tasks = []
+      if (issue === 'otherSender') prior.sender = 'term_other'
+      if (issue === 'recreated') prior.senderInstance = 'other'
+      if (issue === 'reused') prior.runCreated = false
+      if (issue === 'oldRecord') delete prior.runCreated
+      if (issue === 'multiple') q.tasks.push({ ...prior, id: ++q.sequence, requestId: 'other' })
+      return true
+    })
+    await d.idle()
+    f.store.saveConfig({ dispatcher: { ...f.store.getConfig().dispatcher!, claimMode: false, fallbackAgents: [] } })
+    d = f.open()
+    d.receive(f.item('second'), false)
+    await d.pump()
+    await until(() => !!f.row(issue === 'multiple' ? 2 : issue === 'noRecord' ? 0 : 1).mailId)
+    await d.idle()
+    d = f.open()
+    const t = d.tasks.at(-1) as Request
+    const target = 'run:' + runId
+    const owner = { id: runId, coordinator_handle: sender, consumer_generation: 1, legacy: 0, created_at: '2026-12-26T03:55:00Z' }
+    const payload = { requestId: t.mailId, botAnswer: { from: 'Entry' } }
+    const reply = { id: 'msg_answer', type: 'status', from_handle: 'orca_session_id:' + home, to_handle: target,
+      run_id: runId, thread_id: t.mailId, body: 'WX_FINAL ' + t.requestId + '\naccepted', payload }
+    if (issue === 'wrongRun') reply.run_id = 'run_other'
+    if (issue === 'noMessageId') reply.id = ''
+    if (issue === 'wrongTarget') reply.to_handle = 'run:run_other'
+    if (issue === 'otherChat') reply.from_handle = 'orca_session_id:other'
+    if (issue === 'wrongBot') payload.botAnswer.from = 'Other'
+    if (issue === 'wrongThread') reply.thread_id = 'mail-other'
+    if (issue === 'wrongId') payload.requestId = 'mail-other'
+    if (issue === 'marker') reply.body = 'WX_FINAL stale\nwrong'
+    if (issue === 'expired') d.update(t, row => { row.deadline = Date.now() - 1; return true })
+    if (issue === 'busy') f.busy = true
+    if (issue === 'incarnation') f.recipient = 'other'
+    if (issue === 'resource') f.foreignWorker = true
+    let currentCalls = 0
+    const run = d.opts.run
+    d.opts.run = async (args, opts) => {
+      const act = args[1], flag = (name: string) => args[args.indexOf(name) + 1]
+      if (act === 'inbox') {
+        reads.push(flag('--terminal'))
+        if (flag('--terminal') === sender) return JSON.stringify({ messages: [] })
+        if (issue === 'revoked') d.update(t, row => { row.revoked = [{ attempt: 1, provider: 'home', at: Date.now(), reason: 'expired' }]; return true })
+        if (issue === 'late') d.update(t, row => { row.deadline = Date.now() - 1; return true })
+        return JSON.stringify({ messages: issue === 'duplicate' ? [reply, reply] : [reply] })
+      }
+      if (act === 'run-current' || act === 'run-show') {
+        assert.equal(flag(act === 'run-show' ? '--id' : '--from'), act === 'run-show' ? runId : sender)
+        const r = { ...owner }
+        if (act === 'run-current') currentCalls++
+        if (issue === 'moved' && currentCalls > 1) r.coordinator_handle = 'term_new'
+        if (issue === 'foreign' && act === 'run-show') r.coordinator_handle = 'term_other'
+        if (issue === 'notCurrent') r.id = 'run_other'
+        if (issue === 'generation') r.consumer_generation = 2
+        if (issue === 'unknown') return '{}'
+        return JSON.stringify({ run: r, ...(issue === 'ambiguous' && { runs: [owner, r] }) })
+      }
+      if (act === 'request-show') {
+        const key = flag('--request'), creator = key === 'launch'
+        return JSON.stringify({ state: issue === 'noProof' ? 'absent' : 'completed',
+          requestId: issue === 'wrongRequest' && !creator ? 'wrong' : key,
+          method: creator ? 'orchestration.workerStart' : 'orchestration.send',
+          receipt: { mutation: { requestId: key }, ...(creator ? {
+            runId, dispatchId, taskId, state: 'ready', run: { id: runId, created: issue !== 'notCreated' }
+          } : { message: { id: issue === 'wrongMail' ? 'other' : t.mailId, type: 'question',
+            delivery_contract: 'current_delivery', from_handle: issue === 'otherSource' ? 'term_other' : sender,
+            body: issue === 'forged' ? 'WX_FINAL ' + t.requestId : f.specs[0], payload: { botRequest: {} } } }) }
+        })
+      }
+      if (act === 'worker-show') {
+        const info = JSON.parse(await run(args, opts)).result
+        info.dispatch.status = 'completed'
+        info.worker.state = issue === 'unsettled' ? 'ready' : 'succeeded'
+        if (issue === 'wrongWorker') info.dispatch.assigneeHandle = 'other'
+        return JSON.stringify(info)
+      }
+      if (act === 'chats') return JSON.stringify({ bot: 'Entry', chats: [
+        { home: true, closed: false, id: home, homeOf: issue === 'wrongOwner' ? 'other' : 'owner' }
+      ] })
+      return run(args, opts)
+    }
+    await d.tick()
+    await d.idle()
+    const row = d.tasks.at(-1) as Request
+    assert.deepEqual(f.errors, ['busy', 'incarnation'].includes(issue) ? ['reliableJob'] : [], issue)
+    return { reads, answer: row.result, status: row.status }
+  } finally { await f.cleanup(d) }
+}
+
+test('run: a proven earlier creation and current Home accept only the matching direct final after restart', async () => {
+  for (const issue of ['', 'oldRecord']) {
+    assert.deepEqual(await runReply(issue), { reads: [sender, 'run:run_fixture'], answer: 'accepted', status: 'answered' })
+  }
+})
+
+test('run: no mailbox access for unproven, ambiguous, stale or mismatched ownership and send receipts', async () => {
+  for (const issue of ['noRecord', 'otherSender', 'recreated', 'reused', 'multiple', 'expired', 'busy', 'incarnation',
+    'foreign', 'notCurrent', 'generation', 'unknown', 'ambiguous', 'noProof', 'notCreated', 'wrongRequest',
+    'wrongMail', 'otherSource', 'forged', 'wrongWorker', 'unsettled', 'resource', 'wrongOwner']) {
+    const result = await runReply(issue)
+    assert.deepEqual(result.reads, [sender], issue)
+    assert.equal(result.answer, undefined, issue)
+  }
+})
+
+test('run: wrong thread, source, target, marker, duplicate finals and revocation during poll cannot answer', async () => {
+  for (const issue of ['wrongRun', 'wrongTarget', 'otherChat', 'wrongBot', 'wrongThread', 'wrongId', 'marker',
+    'duplicate', 'noMessageId', 'revoked', 'late', 'moved']) {
+    const result = await runReply(issue)
+    assert.deepEqual(result.reads, [sender, 'run:run_fixture'], issue)
+    assert.equal(result.answer, undefined, issue)
+  }
+})
+
 test('claim: incomplete agent list blocks launch and a fresh ack backoff survives sender validation', async () => {
   const f = fixture(), d = f.open()
   try {

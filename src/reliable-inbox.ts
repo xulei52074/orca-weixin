@@ -52,6 +52,20 @@ function statusText(t?: Request): string {
     '结果 ' + (t.result?.slice(0, 1000) || '暂无')].join('\n')
 }
 
+function homePrompt(t: Request): string {
+  const item = t.items[0]
+  return ['只通过 orca orchestration reply --id <本消息id> 交卷，禁止直接发送微信或转发给未授权模型。',
+    '终答首行必须为 WX_FINAL ' + t.requestId + '，第二行起为完整答案。普通进度不算完成。遵守原有审批。',
+    item.quoteSummary, ...item.downloaded.map(d => '附件 ' + d.path),
+    ...item.failedMedia.map(m => '附件下载失败 ' + m.label), t.question].filter(Boolean).join('\n')
+}
+
+function finalText(row: any, t: Request): string {
+  const marker = 'WX_FINAL ' + t.requestId + '\n'
+  const body = typeof row.body === 'string' ? row.body.trim().replace(/\r\n/g, '\n') : ''
+  return payloadOf(row)?.botAnswer && body.startsWith(marker) ? body.slice(marker.length).trim() : ''
+}
+
 export function payloadOf(row: any): any {
   try { return typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload }
   catch { return null }
@@ -83,6 +97,7 @@ export class ReliableInbox {
   private readonly jobs = new Map<string, Promise<void>>()
   private readonly router?: ProviderRouter
   private nextInbox = 0
+  private nextRunCheck = 0
   private stopped = false
 
   constructor(readonly store: StateStore, private readonly account: AccountRecord,
@@ -288,6 +303,8 @@ export class ReliableInbox {
       next.progress = '正在投递'
       next.attempt = 1
       next.sender = this.sender
+      next.senderInstance = this.incarnation
+      next.identity = this.homeSession
       next.startedAt = now
       next.deadline = now + this.timeout
       next.orcaRetryReqId = retry
@@ -295,13 +312,8 @@ export class ReliableInbox {
     })) return
     const current = { ...t, attempt: 1 }
     const file = 'dispatcher-' + retry + '.txt'
-    const item = t.items[0]
-    const prompt = ['只通过 orca orchestration reply --id <本消息id> 交卷，禁止直接发送微信或转发给未授权模型。',
-      '终答首行必须为 WX_FINAL ' + t.requestId + '，第二行起为完整答案。普通进度不算完成。遵守原有审批。',
-      item.quoteSummary, ...item.downloaded.map(d => '附件 ' + d.path),
-      ...item.failedMedia.map(m => '附件下载失败 ' + m.label), t.question].filter(Boolean).join('\n')
     try {
-      fs.writeFileSync(this.store.filePath(file), prompt, { mode: 0o600, flag: 'wx' })
+      fs.writeFileSync(this.store.filePath(file), homePrompt(t), { mode: 0o600, flag: 'wx' })
       const result = await this.run(['orchestration', 'send', '--from', this.sender, '--to', 'bot:' + this.home,
         '--type', 'question', '--subject', 'WX #' + t.id, '--body-file', this.store.filePath(file),
         '--retry-request', retry], 15_000)
@@ -321,38 +333,122 @@ export class ReliableInbox {
 
   // Orca 1.4.322 can return a session address instead of a bot handle. Verify
   // it once per matching inbox batch, never across polls or Home changes.
+  private async currentHome(): Promise<string | undefined> {
+    const data = await this.run(['bot', 'chats', '--bot', this.home])
+    const homes = data.chats?.filter((c: any) => c?.home === true && c.closed !== true)
+    const current = homes?.[0]
+    const cfg = this.store.getConfig()
+    if (data.bot === this.home && !data.truncated && homes?.length === 1 && current.closed === false &&
+        current.homeOf === 'owner' && typeof current.id === 'string' && /^[\w-]{1,150}$/.test(current.id) &&
+        cfg.entryBot.trim() === this.home && cfg.dispatcher?.homeSessionId === this.homeSession &&
+        (this.homeSession === undefined || current.id === this.homeSession)) return current.id
+  }
+
   async homeReplies(rows: any[], id: string): Promise<any[]> {
     if (!id) return []
     let verified: { session: string; sender: string } | undefined
     if (rows.some(row => row?.thread_id === id && row.to_handle === this.sender &&
         typeof row.from_handle === 'string' && row.from_handle.startsWith('orca_session_id:'))) {
       try {
-        const data = await this.run(['bot', 'chats', '--bot', this.home])
-        const homes = data.chats?.filter((c: any) => c?.home === true && c.closed !== true)
-        const current = homes?.[0]
-        const cfg = this.store.getConfig()
-        if (data.bot === this.home && !data.truncated && homes?.length === 1 && current.closed === false &&
-            current.homeOf === 'owner' && typeof current.id === 'string' && /^[\w-]{1,150}$/.test(current.id) &&
-            cfg.entryBot.trim() === this.home && cfg.dispatcher?.homeSessionId === this.homeSession &&
-            (this.homeSession === undefined || current.id === this.homeSession)) {
-          verified = { session: current.id, sender: this.sender }
-        }
+        const session = await this.currentHome()
+        if (session) verified = { session, sender: this.sender }
       } catch (err) { this.opts.log('homeIdentity', err) }
     }
     return rows.filter(row => row && (!row.to_handle || row.to_handle === this.sender) &&
       homeMail(row, this.home, id, verified))
   }
 
+  // A terminal may already coordinate a Run created by an earlier worker.
+  // Never discover a mailbox from a reply, a global inbox or a reused Run.
+  private runOrigin(q: Queue, t: Request): Request | undefined {
+    const tasks = q.tasks.filter(isRequest)
+    const row = tasks.find(x => x.requestId === t.requestId)
+    if (!row || row.id !== t.id || row.attempt !== 1 || t.attempt !== 1 || row.status !== 'started' ||
+        row.provider !== 'home' || row.claimMode || row.claimedAt || row.revoked?.length || row.deliveredAt ||
+        row.uncertain || row.hold || row.reply || row.runId || row.bot !== this.home || row.sender !== this.sender ||
+        row.senderInstance !== this.incarnation || !this.homeSession || row.identity !== this.homeSession ||
+        !row.mailId || row.mailId !== t.mailId || row.orcaRetryReqId !== t.orcaRetryReqId ||
+        !row.startedAt || !row.deadline || Date.now() >= row.deadline || homePrompt(row) !== homePrompt(t)) return
+    // Older retained rows have no runCreated hint. They still need a full
+    // server-side creation receipt, just like rows with a positive hint.
+    const candidates = tasks.filter(x => x.id < row.id && x.runId && (x.runCreated === undefined || x.runCreated === true) &&
+      x.sender === this.sender && x.senderInstance === this.incarnation)
+    const prior = candidates[0]
+    if (candidates.length !== 1 || !prior.claimMode || prior.status !== 'answered' || !prior.claimedAt ||
+        !prior.deliveredAt || prior.deliveredAt > row.startedAt || prior.bot !== this.home ||
+        (prior.provider !== 'codex' && prior.provider !== 'antigravity') || !prior.authorized?.includes(prior.provider) ||
+        !prior.fallbackWorktree || !prior.orcaRetryReqId || !prior.dispatchId || !prior.workerTask ||
+        !prior.identity || prior.identity === this.sender || !/^run_[\w-]+$/.test(prior.runId!)) return
+    return prior
+  }
+
+  private async ownsRun(id: string): Promise<boolean> {
+    await this.dedicatedSender()
+    const bound = await this.run(['orchestration', 'run-current', '--from', this.sender, '--full'])
+    const live = (data: any) => !data.truncated && !data.runs && data.run?.id === id &&
+      data.run.coordinator_handle === this.sender && data.run.consumer_generation === 1 && data.run.legacy === 0 &&
+      !data.run.closed_at && !data.run.revoked_at && (!data.run.state || data.run.state === 'active')
+    if (!live(bound)) return false
+    const shown = await this.run(['orchestration', 'run-show', '--id', id, '--full'])
+    return live(shown) && shown.run.created_at === bound.run.created_at && !!shown.run.created_at
+  }
+
+  private async runFinal(t: Request): Promise<void> {
+    if (Date.now() < this.nextRunCheck) return
+    const prior = this.runOrigin(this.read(), t)
+    if (!prior) return
+    this.nextRunCheck = Date.now() + 3000
+    if (!await this.ownsRun(prior.runId!)) return
+    const receipt = async (request: string, method: string) => {
+      const r = await this.run(['orchestration', 'request-show', '--request', request, '--full'])
+      if (r.state === 'completed' && r.method === method && r.requestId === request &&
+          r.receipt?.mutation?.requestId === request) return r.receipt
+    }
+    const start = await receipt(prior.orcaRetryReqId!, 'orchestration.workerStart')
+    if (start?.state !== 'ready' || start.run?.created !== true || start.run.id !== prior.runId ||
+        start.runId !== prior.runId || start.dispatchId !== prior.dispatchId || start.taskId !== prior.workerTask) return
+    const info = await this.run(['orchestration', 'worker-show', '--dispatch', prior.dispatchId!, '--full'])
+    const d = info.dispatch, w = info.worker, resource = info.terminalResource
+    // The old worker is settled. Only its recorded origin is evidence; it
+    // never receives authority over this Home request.
+    if (d?.id !== prior.dispatchId || d.taskId !== prior.workerTask || d.runId !== prior.runId ||
+        d.hostScope?.kind !== 'local' || d.status !== 'completed' || d.assigneeHandle !== prior.identity ||
+        w?.dispatchId !== d.id || w.state !== 'succeeded' || w.agentTerminalHandle !== prior.identity ||
+        w.startOptions?.agent !== prior.provider || w.startOptions.terminal ||
+        !w.worktreeId?.endsWith('::' + fs.realpathSync(prior.fallbackWorktree!)) ||
+        resource?.ownerDispatchId !== d.id || resource.originDispatchId !== d.id ||
+        resource.terminalHandle !== prior.identity || info.observation?.exactWorker !== true) return
+    const send = await receipt(t.orcaRetryReqId!, 'orchestration.send')
+    const m = send?.message
+    if (m?.id !== t.mailId || m.from_handle !== this.sender || m.type !== 'question' ||
+        m.delivery_contract !== 'current_delivery' || !payloadOf(m)?.botRequest || m.body !== homePrompt(t) ||
+        await this.currentHome() !== t.identity) return
+    const sameOrigin = (q: Queue) => JSON.stringify(this.runOrigin(q, t)) === JSON.stringify(prior)
+    if (!sameOrigin(this.read())) return
+    const target = 'run:' + prior.runId
+    const data = await this.run(['orchestration', 'inbox', '--terminal', target, '--full', '--limit', '500'])
+    if (data.truncated) return
+    const matches = (data.messages ?? data.delivery?.messages ?? []).filter((r: any) =>
+      r?.run_id === prior.runId && typeof r.id === 'string' && /^msg_[\w-]+$/.test(r.id) &&
+      r.type === 'status' && r.from_handle === 'orca_session_id:' + t.identity &&
+      homeMail(r, t.bot, t.mailId!, { sender: target, session: t.identity! }) && finalText(r, t))
+    if (matches.length !== 1 || !await this.ownsRun(prior.runId!) || await this.currentHome() !== t.identity) return
+    this.update(t, (row, q) => {
+      if (!sameOrigin(q)) return false
+      answer(row, finalText(matches[0], t))
+      return true
+    })
+  }
+
   private async inbox(t: Request): Promise<void> {
     const data = await this.run(['orchestration', 'inbox', '--terminal', this.sender, '--full', '--limit', '500'])
     for (const row of await this.homeReplies(data.messages ?? data.delivery?.messages ?? [], t.mailId!)) {
       if (typeof row.body !== 'string') continue
-      const marker = 'WX_FINAL ' + t.requestId + '\n'
-      const body = row.body.trim().replace(/\r\n/g, '\n')
+      const text = finalText(row, t)
       this.update(t, current => {
         if (!['started', 'verify'].includes(current.status) || current.mailId !== t.mailId) return false
-        if (payloadOf(row)?.botAnswer && body.startsWith(marker) && body.slice(marker.length).trim()) {
-          answer(current, body.slice(marker.length).trim())
+        if (text) {
+          answer(current, text)
           return true
         }
         if (row.type === 'status' && current.status !== 'verify' && current.progress !== 'Home 处理中') {
@@ -362,6 +458,7 @@ export class ReliableInbox {
         return false
       })
     }
+    if (t.status === 'started' && !t.claimMode && t.identity) await this.runFinal(t)
   }
 
   private async deliver(t: Request): Promise<void> {
