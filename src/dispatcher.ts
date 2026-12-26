@@ -55,6 +55,7 @@ export interface Queue {
   revision: number
   quotaErrors: number
   tasks: DispatchTask[]
+  receivedIds?: string[]
   pauseUntil: number
   pauseReason: string
 }
@@ -93,7 +94,7 @@ export function resourcePressure(dir: string): string {
 
 // Permission to overlap must be explicit. Attachments and ambiguous instructions
 // go through the same single writer as code changes and memory updates.
-function isReadOnly(items: InboundBatchItem[]): boolean {
+export function isReadOnly(items: InboundBatchItem[]): boolean {
   return items.every(i => !i.quoteSummary && !i.downloaded.length && !i.failedMedia.length &&
     /^(?:只读|\/read|\/p)[\s:：]+\S/i.test(i.text) &&
     !/写入|待办|同步|记录|Obsidian|刚才|上一个|上次|继续|保存|记住|记忆|代码|开发|修改|更新|删除|部署|提交|重构|编译|构建|\b(?:write|commit|push|build|deploy|code|delete|memory)\b/i.test(i.text))
@@ -147,6 +148,9 @@ export class Dispatcher {
     const cfg = read<Partial<PersistedBridgeConfig>>(store, 'config.json', {}).dispatcher ?? { enabled: false }
     if (typeof cfg.enabled !== 'boolean') throw new Error('dispatcher.enabled 配置无效')
     if (cfg.reliableInbox !== undefined && typeof cfg.reliableInbox !== 'boolean') throw new Error('reliableInbox 配置无效')
+    if (!cfg.reliableInbox && (cfg.claimMode || cfg.fallbackAgents?.length)) {
+      throw new Error('请先启用可靠收件')
+    }
     const prior = read<Queue | null>(store, FILE, null)
     if (cfg.reliableInbox) {
       if (!cfg.enabled) throw new Error('reliableInbox 需要启用 dispatcher')

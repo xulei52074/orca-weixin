@@ -229,16 +229,38 @@ const defaultAsyncOrca: AsyncOrca = (args, opts) => new Promise((resolve, reject
   if (args.includes('--environment')) {
     // Never inherit an agent's current run, terminal or remote pairing.
     for (const k of ['ORCA_TERMINAL_HANDLE', 'ORCA_AGENT_SESSION_ID', 'ORCA_AGENT_SESSION_SPAWN_TOKEN',
-      'ORCA_PAIRING_CODE', 'ORCA_ENVIRONMENT', 'ORCA_REMOTE_PAIRING']) delete env[k]
+      'ORCA_PAIRING_CODE', 'ORCA_ENVIRONMENT', 'ORCA_REMOTE_PAIRING', 'ORCA_STRUCTURED_SESSION',
+      'ORCA_CHAT_SCRATCH_DIR', 'ORCA_PROVIDER_TREE', 'ORCA_RUN_ID', 'ORCA_DISPATCH_ID', 'ORCA_TASK_ID']) delete env[k]
   }
   execFile(orcaBin, args, {
     env, encoding: 'utf8', timeout: opts?.timeoutMs ?? 8_000,
     maxBuffer: 8 * 1024 * 1024
   }, (error, stdout, stderr) => {
-    if (error) reject(new Error(/quota|rate.?limit|429|额度|配额/i.test(stderr + stdout) ? 'quota' : 'Orca CLI error'))
-    else resolve(stdout)
+    if (!error) return resolve(stdout)
+    // Only a positive provider rejection is an early switch signal. Never
+    // classify a timeout or an unknown receipt as a failed launch.
+    const code = args.includes('--environment') ? launchErrorCode(stdout, stderr)
+      : /quota|rate.?limit|429|额度|配额/i.test(stderr + stdout) ? 'quota' : 'Orca CLI error'
+    reject(new Error(error.killed ? 'orca_unknown' : code))
   })
 })
+
+export function launchErrorCode(stdout: string, stderr: string): string {
+  // Neither a UUID containing "429" nor a quota hint in a recovery command
+  // constitutes proof. Prefer a structured outcome over stderr diagnostics.
+  const raw = stdout.trim() || stderr.trim()
+  let code: string = raw
+  try {
+    const json = JSON.parse(raw)
+    const r = json.result ?? json.error ?? json
+    if ([r.state, r.outcome, r.code, json.error?.code].includes('outcome_unknown')) return 'orca_unknown'
+    if (r.state === 'failed' || r.outcome === 'failed') return 'provider_unavailable'
+    code = r.code ?? r.errorCode ?? r.failedStage ?? json.error?.code ?? ''
+  } catch {}
+  if (/^(quota|quota_exceeded|insufficient_quota|rate_limit(?:_exceeded)?|429|usage_limit_reached)$/i.test(code)) return 'quota'
+  if (/^(provider[-_]open[-_]failed|agent_readiness|provider_unavailable|model_unavailable)$/i.test(code)) return 'provider_unavailable'
+  return 'orca_unknown'
+}
 
 function defaultRunOrca(args: string[], opts: { timeoutMs?: number } = {}): string {
   const orcaBin = resolveOrcaBin()
@@ -1366,6 +1388,10 @@ export class WeixinBridgeService {
   async restart(): Promise<WeixinSnapshot> {
     await this.stop()
     return this.start()
+  }
+
+  get pendingFile(): string {
+    return this.store.filePath(this.reliable ? 'dispatch-queue.json' : 'pending-reqs.json')
   }
 
   async logout(): Promise<WeixinSnapshot> {

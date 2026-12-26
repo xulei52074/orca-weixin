@@ -1,9 +1,10 @@
 import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { ProviderRouter, type Grant } from './provider-router'
 import { withFileLockSync } from './filelock'
 import { IlinkRateLimitError } from './ilink-limit.mjs'
 import { reliableSendKey } from './send'
-import type { AccountRecord, StateStore } from './state'
+import { SEEN_HARD_CAP, type AccountRecord, type StateStore } from './state'
 import type { DispatchOptions, DispatchTask, InboundBatchItem, Queue } from './dispatcher'
 
 const FILE = 'dispatch-queue.json'
@@ -11,7 +12,7 @@ const ACK_AFTER = 4500 // 200 ms scheduler plus headroom for the first network a
 const ACTIVE = ['dispatching', 'started', 'fallback_started', 'verify']
 const FINAL = ['answered', 'failed']
 
-export interface Request extends DispatchTask {
+export interface Request extends DispatchTask, Grant {
   reliable: true
   requestId: string
   receivedAt: number
@@ -70,8 +71,10 @@ export class ReliableInbox {
   readonly reliable = true
   readonly home: string
   readonly sender: string
+  readonly incarnation: string
   readonly timeout: number
   private readonly jobs = new Map<string, Promise<void>>()
+  private readonly router?: ProviderRouter
   private nextInbox = 0
   private stopped = false
 
@@ -81,22 +84,39 @@ export class ReliableInbox {
     const cfg = config.dispatcher!
     this.home = config.entryBot.trim()
     this.sender = config.terminalHandle?.trim() || ''
+    this.incarnation = cfg.senderIncarnationId?.trim() || ''
     this.timeout = cfg.timeoutMs ?? 1_800_000
     if (!account.ownerUserId?.trim() || cfg.ownerUserId !== account.ownerUserId ||
         config.routingMode !== 'unified' || !this.home || !/^term_[\w-]+$/.test(this.sender) ||
-        !Number.isSafeInteger(this.timeout) || this.timeout < 1 || this.timeout > 86_400_000) {
-      throw new Error('可靠收件需要绑定 ownerUserId、unified、固定入口和专用 terminalHandle')
+        !this.incarnation || !Number.isSafeInteger(this.timeout) || this.timeout < 1 || this.timeout > 86_400_000) {
+      throw new Error('可靠收件需要绑定 ownerUserId、unified、固定入口、专用 terminalHandle 和 senderIncarnationId')
     }
-    if (Object.keys(store.getPendingReqs()).length) throw new Error('请先排空旧 pending')
+    if (cfg.claimMode !== undefined && typeof cfg.claimMode !== 'boolean') throw new Error('claimMode 配置无效')
+    if (!cfg.claimMode && cfg.fallbackAgents?.length) throw new Error('备用执行者需要 claimMode')
+    if (cfg.claimMode) this.router = new ProviderRouter(this, cfg)
+    const legacy = store.filePath('pending-reqs.json')
+    if (fs.existsSync(legacy)) {
+      const pending = JSON.parse(fs.readFileSync(legacy, 'utf8'))
+      if (!pending || typeof pending !== 'object' || Array.isArray(pending) || Object.keys(pending).length) {
+        throw new Error('请先核对并排空旧 pending')
+      }
+    }
     this.transaction(q => {
       if (q.tasks.some(t => !isRequest(t) && (t.hold || !t.deliveredAt || t.reply))) {
         throw new Error('请先排空旧调度队列')
       }
       for (const t of q.tasks.filter(isRequest)) {
-        if (t.status === 'dispatching') verification(t)
+        if (!t.deliveredAt && t.provider !== 'local' && !!t.claimMode !== !!this.router) {
+          throw new Error('先排空队列再变更 claimMode')
+        }
+        if (!t.claimMode && t.status === 'dispatching') verification(t)
+        if (t.claimMode && !t.deliveredAt) this.router!.validate(t)
       }
       const held = q.tasks.filter(isRequest).find(t => t.hold && t.id === cfg.releaseTaskId)
-      if (held) answer(held, '已人工核实并结束，不再自动重投。', true)
+      if (held) {
+        delete held.ticketHash
+        answer(held, '已人工核实并结束，不再自动重投。', true)
+      }
       return true
     }, prior === null)
   }
@@ -111,13 +131,19 @@ export class ReliableInbox {
     const config = this.store.getConfig()
     if (!current?.botToken || current.ownerUserId !== this.account.ownerUserId ||
         current.accountId !== this.account.accountId || q.account !== current.accountId || q.owner !== current.ownerUserId ||
-        config.dispatcher?.ownerUserId !== q.owner || !config.dispatcher.enabled || !config.dispatcher.reliableInbox ||
+        config.dispatcher?.ownerUserId !== q.owner || config.dispatcher.enabled !== true || config.dispatcher.reliableInbox !== true ||
+        config.dispatcher.senderIncarnationId !== this.incarnation || !!config.dispatcher.claimMode !== !!this.router ||
         config.routingMode !== 'unified' || config.entryBot.trim() !== this.home || config.terminalHandle?.trim() !== this.sender ||
         q.version !== 1 || !Number.isSafeInteger(q.sequence) || !Number.isSafeInteger(q.revision) ||
         !Array.isArray(q.tasks) || new Set(q.tasks.map(t => t.id)).size !== q.tasks.length ||
+        (q.receivedIds !== undefined && !Array.isArray(q.receivedIds)) ||
+        new Set(q.tasks.filter(isRequest).map(t => t.requestId)).size !== q.tasks.filter(isRequest).length ||
+        q.tasks.filter(t => ACTIVE.includes(t.status)).length > 1 ||
         q.tasks.some(t => !Number.isSafeInteger(t.id) || t.id < 1 || t.id > q.sequence || !t.items?.length || !t.prefix ||
           (isRequest(t) && (!t.requestId || !Number.isSafeInteger(t.receivedAt) || !Number.isSafeInteger(t.attempt) ||
-            !['received', ...ACTIVE, ...FINAL].includes(t.status) || t.bot !== this.home ||
+            !['received', ...ACTIVE, ...FINAL].includes(t.status) || (!t.deliveredAt && t.bot !== this.home) ||
+            (t.deliveredAt && !FINAL.includes(t.status)) || (t.hold && t.status !== 'verify') ||
+            (t.status === 'received' && (t.claimedAt || t.ticketHash || t.result || t.reply)) ||
             (ACTIVE.includes(t.status) && (!t.orcaRetryReqId || !t.deadline || t.sender !== this.sender)) ||
             (FINAL.includes(t.status) && !t.result))))) {
       throw new Error('可靠队列、配置或绑定异常，拒绝派发')
@@ -159,7 +185,9 @@ export class ReliableInbox {
   receive(item: InboundBatchItem, stop: boolean, now = Date.now()): void {
     if (!item.msgId) throw new Error('missing_message_id')
     this.transaction(q => {
-      if (q.tasks.some(t => t.items.some(i => i.msgId === item.msgId))) return false
+      // A later member of this getupdates batch can still fail before the
+      // seen file or cursor commits, even after a fast local reply is pruned.
+      if (q.receivedIds?.includes(item.msgId) || q.tasks.some(t => t.items.some(i => i.msgId === item.msgId))) return false
       const query = /^\/状态\s+#?([1-9]\d*)$/.exec(item.text.trim())
       const local = query || stop || /^\/(agents?|bots|use|状态)(\s|$)/i.test(item.text.trim())
       if (!local && q.tasks.filter(t => !t.deliveredAt).length >= 100) throw new Error('queue_full')
@@ -167,9 +195,11 @@ export class ReliableInbox {
       const t: Request = { id, reliable: true, requestId: randomUUID(), receivedAt: now, readyAt: now,
         status: 'received', provider: local ? 'local' : 'home', attempt: 0, bot: this.home,
         prefix: '【#' + id + '】', readOnly: false, explicit: false, question: item.text || '微信附件', items: [item] }
+      if (!local) this.router?.authorize(t)
       if (query) answer(t, statusText(q.tasks.filter(isRequest).find(x => x.id === Number(query[1]))))
       else if (local) answer(t, '可靠模式固定由 Home 串行处理。使用 /状态 128 查单，不会中断其他会话。')
       q.tasks.push(t)
+      q.receivedIds = [...(q.receivedIds ?? []), item.msgId].slice(-SEEN_HARD_CAP)
       return true
     })
   }
@@ -177,7 +207,11 @@ export class ReliableInbox {
   run(args: string[], timeoutMs = 8000): Promise<any> {
     return this.opts.run([...args, '--environment', 'local', '--json'], { timeoutMs }).then(raw => {
       const json = JSON.parse(raw)
-      if (json.ok === false) throw new Error('orca_error')
+      if (json.ok === false) {
+        const error = json.error?.code
+        throw new Error(/^(quota|provider_unavailable|provider-open-failed|model_unavailable|agent_readiness)$/.test(error)
+          ? error : 'orca_error')
+      }
       return json.result ?? json
     })
   }
@@ -187,8 +221,17 @@ export class ReliableInbox {
     const matches = rows?.filter((s: any) => s.handle === this.sender)
     const s = matches?.[0]
     if (matches?.length !== 1 || s.title !== 'WeChat Bridge' || s.connected !== true ||
+        s.incarnationId !== this.incarnation || s.verdict !== 'live' || !s.worktreeId ||
         s.orphaned || s.agent || s.agentId || s.dispatchId || s.taskId || s.busy || s.activeTask) {
       throw new Error('sender_unavailable')
+    }
+    // terminal list alone has no agent ownership field in Orca 1.4.322.
+    // Require a dedicated shell workspace. Refuse even ambiguous terminal
+    // agents there, without inspecting their commands or attaching to a PTY.
+    const agents = await this.run(['agent', 'list', '--worktree', 'id:' + s.worktreeId])
+    if (agents.truncated || !Array.isArray(agents.agents) ||
+        agents.agents.some((a: any) => a.kind !== 'chat' || a.handle === this.sender || a.terminalHandle === this.sender)) {
+      throw new Error('sender_busy')
     }
   }
 
@@ -203,6 +246,7 @@ export class ReliableInbox {
       return
     }
     if (this.paused() || this.stopped) return
+    if (this.router) return this.router.start(t)
     const now = Date.now()
     const retry = randomUUID()
     if (!this.transaction(q => {
@@ -247,7 +291,7 @@ export class ReliableInbox {
   private async inbox(t: Request): Promise<void> {
     const data = await this.run(['orchestration', 'inbox', '--terminal', this.sender, '--full', '--limit', '500'])
     for (const row of data.messages ?? data.delivery?.messages ?? []) {
-      if (!homeMail(row, t.bot, t.mailId!) || typeof row.body !== 'string') continue
+      if ((row.to_handle && row.to_handle !== this.sender) || !homeMail(row, t.bot, t.mailId!) || typeof row.body !== 'string') continue
       const marker = 'WX_FINAL ' + t.requestId + '\n'
       const body = row.body.trim().replace(/\r\n/g, '\n')
       this.update(t, current => {
@@ -299,7 +343,7 @@ export class ReliableInbox {
     })
   }
 
-  private background(key: string, work: () => Promise<void>): void {
+  background(key: string, work: () => Promise<void>): void {
     if (this.jobs.has(key)) return
     this.jobs.set(key, work().catch(err => this.opts.log('reliableJob', err)).finally(() => this.jobs.delete(key)))
   }
@@ -313,7 +357,7 @@ export class ReliableInbox {
     const tasks = this.tasks.filter(isRequest)
     const next = tasks.find(t => t.status === 'received')
     if (next && !tasks.some(t => ACTIVE.includes(t.status)) && !this.paused()) {
-      this.background('launch', () => this.launch(next))
+      this.background('launch:' + next.requestId + ':' + next.attempt, () => this.launch(next))
     }
   }
 
@@ -321,6 +365,11 @@ export class ReliableInbox {
     const now = Date.now()
     for (const t of this.tasks.filter(isRequest)) {
       if (t.deliveredAt) continue
+      if (this.router && t.claimMode) {
+        this.router.observe(t, now, this.stopped)
+        this.background('send:' + t.id, () => this.deliver(t))
+        continue
+      }
       if (['dispatching', 'started'].includes(t.status) && now >= t.deadline!) {
         this.update(t, row => {
           if (!['dispatching', 'started'].includes(row.status)) return false

@@ -35,6 +35,7 @@ const CONTEXT_TOKENS_FILE = path.join(STATE_DIR, "context-tokens.json");
 const TYPING_TICKETS_FILE = path.join(STATE_DIR, "typing-tickets.json");
 const DELIVERED_REQS_FILE = path.join(STATE_DIR, "delivered-reqs.json");
 const PENDING_REQS_FILE = path.join(STATE_DIR, "pending-reqs.json");
+const QUEUE_FILE = path.join(STATE_DIR, "dispatch-queue.json");
 const ACTIVITY_FILE = path.join(STATE_DIR, "activity.json");
 const SEEN_IDS_FILE = path.join(STATE_DIR, "seen-ids.json");
 const SEND_LEDGER_FILE = path.join(STATE_DIR, "send-ledger.json");
@@ -124,7 +125,11 @@ function readJson(filePath, fallback = null) {
 function writeJsonSecure(filePath, data) {
   fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: "utf-8", mode: 0o600 });
+  const fd = fs.openSync(tmp, "wx", 0o600);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(data, null, 2));
+    if (filePath === QUEUE_FILE) fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
   fs.renameSync(tmp, filePath);
   try {
     fs.chmodSync(filePath, 0o600);
@@ -918,6 +923,13 @@ async function sendArgs(args) {
 }
 
 function readActivePendingReqs() {
+  if (readJson(CONFIG_FILE, {}).dispatcher?.reliableInbox) {
+    const tasks = readJson(QUEUE_FILE, {}).tasks;
+    if (!Array.isArray(tasks)) return [];
+    return tasks.filter(t => t.reliable && !t.deliveredAt).map(t => ({
+      id: t.id, status: t.status, provider: t.provider, attempt: t.attempt, createdAt: t.receivedAt,
+    }));
+  }
   const raw = readJson(PENDING_REQS_FILE, {});
   const delivered = readJson(DELIVERED_REQS_FILE, {});
   const cutoff = Date.now() - 24 * 3600_000;
@@ -939,6 +951,122 @@ function readActivePendingReqs() {
     .sort((a, b) => a.createdAt - b.createdAt);
 }
 
+// The process environment supplied by the local Orca runtime, never a claimed
+// bot name or a caller-supplied --from, must match the pinned recipient. This
+// protocol coordinates trusted processes under one OS user, not hostile users.
+async function requestCommand(command, args) {
+  const flags = new Map();
+  const allowed = command === "status" ? ["--id"] : ["--id", "--request", "--attempt", "--provider",
+    ...(command === "claim" ? ["--ticket-file"] : ["--complete", "--text-file"])];
+  for (let i = 0; i < args.length; i++) {
+    const key = args[i];
+    if (!allowed.includes(key) || flags.has(key)) throw new Error("invalid");
+    const value = key === "--complete" ? true : args[++i];
+    if (!value || (typeof value === "string" && value.startsWith("--"))) throw new Error("invalid");
+    flags.set(key, value);
+  }
+  const id = Number(flags.get("--id"));
+  const attempt = Number(flags.get("--attempt"));
+  const request = flags.get("--request");
+  const provider = flags.get("--provider");
+  const caller = provider === "home" ? process.env.ORCA_AGENT_SESSION_ID : process.env.ORCA_TERMINAL_HANDLE;
+  const submit = command === "submit";
+  const status = command === "status";
+  if (!Number.isSafeInteger(id) || id < 1 || (!status &&
+      (!Number.isSafeInteger(attempt) || attempt < 1 || !caller || !request ||
+       !["home", "codex", "antigravity"].includes(provider)))) throw new Error("invalid");
+  let text = "";
+  if (submit && flags.get("--complete") && flags.get("--text-file")) {
+    const file = flags.get("--text-file");
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 400000 || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077)))) {
+      throw new Error("unsafe_result");
+    }
+    text = fs.readFileSync(file, "utf8").trim();
+  }
+  if (submit && (!text || text.length > 100000 || text === "NO_REPLY")) throw new Error("not_complete");
+  const ticket = !submit && !status ? path.join(STATE_DIR, "pickup-" + request + "-" + attempt) : "";
+  if (ticket && flags.get("--ticket-file") !== ticket) throw new Error("invalid");
+  const until = Date.now() + 10000;
+  // A new worker may run the claim command before worker-show has independently
+  // confirmed its assignee. Never release the body until that check has landed.
+  while (ticket && provider !== "home" && Date.now() < until) {
+    const row = readJsonStrict(QUEUE_FILE).value?.tasks?.find(t => t.requestId === request);
+    if (!row || row.status !== "dispatching" || row.attempt !== attempt || row.identity) break;
+    await sleep(100);
+  }
+  const result = await withFileLock(path.join(STATE_DIR, "dispatch-queue.lock"), () => {
+    const q = readJsonStrict(QUEUE_FILE).value;
+    const account = readJsonStrict(ACCOUNT_FILE).value;
+    const config = readJsonStrict(CONFIG_FILE).value;
+    const policy = config?.dispatcher;
+    if (!q || q.version !== 1 || !Number.isSafeInteger(q.revision) || !account?.ownerUserId ||
+        !account.botToken || q.owner !== account.ownerUserId || q.account !== account.accountId ||
+        policy?.ownerUserId !== q.owner || policy.enabled !== true || policy.reliableInbox !== true ||
+        config.routingMode !== "unified") throw new Error("binding");
+    const rows = q.tasks.filter(t => t.reliable && t.id === id);
+    const t = rows[0];
+    if (rows.length !== 1 || t.bot !== config.entryBot || q.tasks.filter(x => x.requestId === t.requestId).length !== 1) {
+      throw new Error("unknown");
+    }
+    if (status) return { id, status: t.status, provider: t.provider, attempt: t.attempt,
+      ack: !!t.ackAt, delivered: !!t.deliveredAt, held: !!t.hold };
+    if (policy.claimMode !== true || !t.claimMode || t.provider !== provider || t.attempt !== attempt ||
+        t.requestId !== request || t.identity !== caller || t.sender !== config.terminalHandle || t.deliveredAt ||
+        (provider === "home" ? caller !== policy.homeSessionId : !t.dispatchId || !t.runId || !t.workerTask)) {
+      throw new Error("identity");
+    }
+    if (submit) {
+      if (!["started", "fallback_started", "verify"].includes(t.status) || !t.claimedAt || t.ticketHash ||
+          t.submission || t.result || t.reply) throw new Error("not_owned");
+      if (provider === "home") {
+        t.result = t.reply = text;
+        t.status = "answered";
+        t.hold = false;
+        t.retryAt = 0;
+        t.progress = "已完成";
+      } else {
+        t.submission = text;
+        t.progress = "已交卷，等待核对 worker_done";
+      }
+      q.revision++;
+      writeJsonSecure(QUEUE_FILE, q);
+      return { id, status: "submitted" };
+    }
+    const timeout = policy.timeoutMs ?? 1800000;
+    if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 86400000 ||
+        !t.senderInstance || t.senderInstance !== policy.senderIncarnationId ||
+        t.status !== "dispatching" || t.claimedAt || !t.ticketHash || !t.offeredAt || t.offeredAt > Date.now() ||
+        Date.now() - t.offeredAt >= 60000 || fs.existsSync(path.join(STATE_DIR, "dispatcher-paused")) ||
+        t.items.length !== 1 || q.tasks.some(x => x !== t && (x.hold || ["dispatching", "started", "fallback_started", "verify"].includes(x.status)))) {
+      throw new Error("revoked");
+    }
+    const item = t.items[0];
+    if (provider !== "home" && (!Array.isArray(t.authorized) || !t.authorized.includes(provider) ||
+        !Array.isArray(policy.fallbackAgents) || !policy.fallbackAgents.includes(provider) ||
+        !t.fallbackWorktree || t.fallbackWorktree !== policy.fallbackWorktree ||
+        fs.realpathSync(t.fallbackWorktree) !== fs.realpathSync(process.cwd()) ||
+        (t.scope !== "read-only" && !(t.scope === "authorized" && policy.fallbackScope === "authorized")) ||
+        item.downloaded.length || item.failedMedia.length || item.quoteSummary)) throw new Error("not_authorized");
+    const digest = crypto.createHash("sha256").update(fs.readFileSync(ticket)).digest();
+    const expected = Buffer.from(t.ticketHash, "hex");
+    if (digest.length !== expected.length || !crypto.timingSafeEqual(digest, expected)) throw new Error("invalid");
+    t.claimedAt = Date.now();
+    t.deadline = t.claimedAt + timeout;
+    t.status = provider === "home" ? "started" : "fallback_started";
+    t.progress = "已领取";
+    delete t.ticketHash;
+    q.revision++;
+    writeJsonSecure(QUEUE_FILE, q);
+    try { fs.unlinkSync(ticket); } catch {}
+    // Construct the *only* body-bearing response after committing ownership.
+    return { id, scope: t.scope === "read-only" ? "严格只读，禁止写操作或转交" : "按原权限和审批执行，不得扩大授权",
+      text: item.text, quote: item.quoteSummary, attachments: item.downloaded.map(d => ({ kind: d.kind, path: d.path })),
+      failed: item.failedMedia.map(m => m.label) };
+  }, { timeoutMs: 2000, staleMs: Infinity });
+  console.log(JSON.stringify(result));
+}
+
 function dispatcherStatus() {
   const file = readJsonStrict(path.join(STATE_DIR, "dispatch-queue.json"));
   const enabled = readJson(CONFIG_FILE, {}).dispatcher?.enabled === true;
@@ -946,8 +1074,8 @@ function dispatcherStatus() {
   const tasks = file.value?.tasks ?? [];
   return {
     enabled,
-    queued: tasks.filter(t => t.status === "queued").length,
-    active: tasks.filter(t => ["running", "dispatching"].includes(t.status)).length,
+    queued: tasks.filter(t => ["queued", "received"].includes(t.status)).length,
+    active: tasks.filter(t => ["running", "dispatching", "started", "fallback_started"].includes(t.status)).length,
     late: tasks.filter(t => t.status === "late_watch").length,
     held: tasks.filter(t => t.hold).map(t => t.id),
     outbox: tasks.filter(t => t.reply).length,
@@ -972,7 +1100,7 @@ function cmdStatus() {
         syncBufPresent: Boolean(syncBuf?.get_updates_buf),
         dispatcher: dispatcherStatus(),
         pendingCount: pending.length,
-        pendingReqsFile: PENDING_REQS_FILE,
+        pendingReqsFile: config.dispatcher?.reliableInbox ? QUEUE_FILE : PENDING_REQS_FILE,
         config,
       },
       null,
@@ -988,7 +1116,7 @@ function cmdPending() {
     JSON.stringify(
       {
         stateDir: STATE_DIR,
-        pendingReqsFile: PENDING_REQS_FILE,
+        pendingReqsFile: readJson(CONFIG_FILE, {}).dispatcher?.reliableInbox ? QUEUE_FILE : PENDING_REQS_FILE,
         syncBufPresent: Boolean(syncBuf?.get_updates_buf),
         count: pending.length,
         dispatcher: dispatcherStatus(),
@@ -1512,7 +1640,9 @@ function printHelp() {
 Usage:
   node bin/orca-weixin.mjs send --text-file <file> [--file <attachment>]... [--to <userId>] [--req <reqId>] [--key <id>] [--bot <label>]
   node bin/orca-weixin.mjs send --text "<message>" [--file <attachment>]...
-  node bin/orca-weixin.mjs status
+  node bin/orca-weixin.mjs status [--id <number>]
+  node bin/orca-weixin.mjs claim --id N --request ID --attempt N --provider NAME --ticket-file PATH
+  node bin/orca-weixin.mjs submit --id N --request ID --attempt N --provider NAME --complete --text-file PATH
   node bin/orca-weixin.mjs pending
   node bin/orca-weixin.mjs health [--offline]
   node bin/orca-weixin.mjs stats
@@ -1525,7 +1655,10 @@ Usage:
 
 async function main() {
   const [sub, ...rest] = process.argv.slice(2);
-  if (sub === "send") {
+  if (sub === "claim" || sub === "submit" || (sub === "status" && rest.length)) {
+    try { await requestCommand(sub, rest); }
+    catch { throw new Error("REQUEST_REFUSED"); }
+  } else if (sub === "send") {
     await cmdSend(rest);
   } else if (sub === "status") {
     cmdStatus();

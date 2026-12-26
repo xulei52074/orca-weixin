@@ -55,6 +55,9 @@ function formatStatusBar(snapshot: WeixinSnapshot): {
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
+  // The panel checker mounts a fresh worker for every scenario, even with
+  // mocked requests. It must never sync settings or auto-start a listener.
+  if (process.env.ORCA_PLUGIN_CHECK_PANELS !== undefined) return
   const pushSnapshot = (snapshot: WeixinSnapshot) => {
     orca.panels.post('weixin.state', snapshot)
     const sb = formatStatusBar(snapshot)
@@ -173,7 +176,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('weixin.pending', async () => {
     return {
       pending: bridge.getPendingRequests(),
-      pendingReqsFile: bridge.store.filePath('pending-reqs.json')
+      pendingReqsFile: bridge.pendingFile
     }
   })
 
@@ -231,7 +234,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await bridge.stop()
     const remaining = bridge.getPendingRequests().length
     return remaining > 0
-      ? `WeChat ClawBot listener stopped (${remaining} pending reply request(s) preserved in ${bridge.store.filePath('pending-reqs.json')}).`
+      ? `WeChat ClawBot listener stopped (${remaining} pending reply request(s) preserved in ${bridge.pendingFile}).`
       : 'WeChat ClawBot listener stopped.'
   })
 

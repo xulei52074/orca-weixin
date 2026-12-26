@@ -21,6 +21,12 @@ export interface PersistedBridgeConfig extends BridgeConfigView {
     timeoutMs?: number
     releaseTaskId?: number
     reliableInbox?: boolean
+    senderIncarnationId?: string
+    claimMode?: boolean
+    homeSessionId?: string
+    fallbackAgents?: ('codex' | 'antigravity')[]
+    fallbackScope?: 'read-only' | 'authorized'
+    fallbackWorktree?: string
   }
   /** Quiet window (ms) used to merge a burst of owner messages. */
   coalesceWindowMs?: number

@@ -11,8 +11,9 @@ const owner = 'fixture-owner'
 const account = { accountId: 'fixture', ownerUserId: owner, botToken: 'fixture', baseUrl: 'https://example.invalid',
   cdnBaseUrl: '', savedAt: '' }
 const config = { entryBot: 'Entry', terminalHandle: 'term_bridge',
-  dispatcher: { enabled: true, reliableInbox: true, ownerUserId: owner } }
-const terminal = { title: 'WeChat Bridge', connected: true, handle: config.terminalHandle }
+  dispatcher: { enabled: true, reliableInbox: true, ownerUserId: owner, senderIncarnationId: 'pinned' } }
+const terminal = { title: 'WeChat Bridge', connected: true, handle: config.terminalHandle,
+  incarnationId: 'pinned', verdict: 'live', worktreeId: 'fixture' }
 
 async function until(ok: () => boolean, timeout = 3000) {
   const end = Date.now() + timeout
@@ -41,6 +42,7 @@ test('reliable: persisted before cursor, deduped, real 5s budget despite stalled
   function create() {
     const bridge = new WeixinBridgeService({ stateDir: root, resourceCheck: () => '',
       async runOrcaAsync(args) {
+        if (args[0] === 'agent') return JSON.stringify({ agents: [] })
         if (args[1] === 'list' && args[0] === 'terminal') return JSON.stringify({ terminals: [terminal] })
         if (args[1] === 'send') {
           assert.ok(!args.includes('--chat') && args.includes('term_bridge'))
@@ -149,4 +151,42 @@ test('reliable: serial Home, offline outbox survives restart, pinned terminal an
     assert.equal(delivered.length, 1)
     assert.equal(launches, 0)
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test('reliable: completed legacy queue migrates in place, pending/corrupt legacy state blocks, replay survives history pruning', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wx-migration-'))
+  const store = new StateStore(dir)
+  const opts = { check: () => '', log() {}, async run() { throw new Error('no launch') }, async send() {} }
+  const make = (id: string) => ({ msgId: id, text: '/状态 9', downloaded: [], failedMedia: [], quoteSummary: '', createdAt: 1 })
+  try {
+    store.saveAccount(account)
+    store.saveConfig(config)
+    const legacy = { version: 1, account: account.accountId, owner, revision: 7, sequence: 9,
+      pauseUntil: 0, pauseReason: '', quotaErrors: 0, tasks: [{ id: 9, bot: 'Entry', status: 'running',
+        readyAt: 1, prefix: '#9', items: [make('legacy')], requestId: 'old' }] }
+    const open = () => Dispatcher.open(store, account, opts) as ReliableInbox
+    store.writeJsonSecure('dispatch-queue.json', legacy)
+    assert.throws(open, /旧调度队列/)
+    Object.assign(legacy.tasks[0], { status: 'answered', deliveredAt: 2 })
+    store.writeJsonSecure('dispatch-queue.json', legacy)
+    fs.writeFileSync(store.filePath('pending-reqs.json'), '{')
+    assert.throws(open, err => err instanceof SyntaxError)
+    store.writeJsonSecure('pending-reqs.json', { old: { createdAt: 1 } })
+    assert.throws(open, /旧 pending/)
+    store.writeJsonSecure('pending-reqs.json', {})
+    const d = open()
+    for (let i = 0; i < 52; i++) d.receive(make('local' + i), false)
+    assert.equal(d.tasks[1].id, 10)
+    await d.tick()
+    await d.idle()
+    assert.equal(d.tasks.length, 50)
+    const restored = open()
+    restored.receive(make('local0'), false)
+    assert.equal(restored.tasks.length, 50)
+    assert.equal(restored.activeCount, 0)
+    assert.equal(restored.tasks.at(-1)!.id, 61)
+    await restored.idle()
+    store.saveConfig({ dispatcher: { enabled: false } })
+    assert.equal(Dispatcher.open(store, account, opts), null)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
