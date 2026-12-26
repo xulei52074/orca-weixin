@@ -4,6 +4,8 @@
 
 [中文文档](#中文指南) | [English Documentation](#english-guide) | [本次更新](#本次更新feathardening-分支)
 
+**可靠收件与主备接管（默认关闭）**　参见[分阶段配置、授权和回滚](docs/reliable/README.md)。启用后由桥接统一发微信，Home 串行处理。需要备用时先领取再执行。测试请运行 `node scripts/check-reliable.mjs`，避免面板检查加载个人绑定。
+
 ---
 
 ## 本次更新（feat/hardening 分支）
@@ -216,10 +218,10 @@ orca plugin install https://github.com/Lukechu88/orca-weixin --approve
 ### 🛠️ Development & Verification
 
 ```bash
-orca plugin validate .
-orca plugin test .
-orca plugin check .
+node scripts/check-reliable.mjs
 ```
+
+The wrapper runs validation, tests and panel checks with a disposable home and a loopback fixture. See the [opt-in reliable inbox runbook](docs/reliable/README.md) before enabling fallback.
 
 ### 🧰 Operations CLI
 
