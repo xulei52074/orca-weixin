@@ -82,7 +82,8 @@ export class ProviderRouter {
           !t.senderInstance || t.senderInstance !== this.inbox.incarnation)) ||
         ((active || t.status === 'dispatching') && t.provider === 'home' &&
           t.identity !== this.policy.homeSessionId) ||
-        (active && (!t.claimedAt || t.ticketHash || !t.identity || (t.provider !== 'home' && !t.dispatchId))) ||
+        (active && (!t.claimedAt || t.ticketHash || !t.identity || (t.provider === 'home') !== (t.status === 'started') ||
+          (t.provider !== 'home' && (!t.dispatchId || !t.workerTask || !t.runId)))) ||
         (t.status === 'received' && (t.claimedAt || t.ticketHash))) {
       throw new Error('领取记录异常，拒绝自动重投')
     }

@@ -190,3 +190,52 @@ test('reliable: completed legacy queue migrates in place, pending/corrupt legacy
     assert.equal(Dispatcher.open(store, account, opts), null)
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('reliable: failed queue write and failed seen write both retain cursor, replay creates one order', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wx-cursor-'))
+  const store = new StateStore(dir)
+  store.saveConfig(config)
+  store.saveAccount(account)
+  store.saveSyncBuf('old')
+  const cursors: string[] = []
+  const replies: string[] = []
+  let failQueue = true, failSeen = true
+  const bridge = new WeixinBridgeService({ stateDir: dir, resourceCheck: () => '',
+    pollRetryBaseDelayMs: 10, pollRetryMaxDelayMs: 10,
+    async runOrcaAsync() { throw new Error('local only') },
+    async fetchFn(url, init) {
+      if (String(url).endsWith('/getupdates')) {
+        if (cursors.length < 3) {
+          cursors.push(JSON.parse(String(init?.body)).get_updates_buf)
+          return Response.json({ msgs: [msg('one', '/状态 7')], get_updates_buf: 'new' })
+        }
+        return new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('abort'))))
+      }
+      if (String(url).endsWith('/sendmessage')) replies.push(JSON.parse(String(init?.body)).msg.client_id)
+      return Response.json({ ret: 0 })
+    } })
+  const write = bridge.store.writeJsonSecure.bind(bridge.store)
+  bridge.store.writeJsonSecure = (file, value) => {
+    if (failQueue && file === 'dispatch-queue.json' && cursors.length) {
+      failQueue = false
+      throw new Error('fixture queue failure')
+    }
+    if (failSeen && file === 'seen-ids.json') {
+      failSeen = false
+      throw new Error('fixture seen failure')
+    }
+    write(file, value)
+  }
+  try {
+    await bridge.start()
+    await until(() => store.getSyncBuf() === 'new' && replies.length > 0)
+    assert.ok(!failQueue && !failSeen)
+    assert.deepEqual(cursors, ['old', 'old', 'old'])
+    assert.deepEqual(store.loadSeenIds().ids, ['one'])
+    assert.equal(store.readJson<any>('dispatch-queue.json', {}).sequence, 1)
+    assert.equal(replies.length, 1)
+  } finally {
+    await bridge.dispose()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

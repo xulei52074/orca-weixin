@@ -987,12 +987,14 @@ async function requestCommand(command, args) {
   if (submit && (!text || text.length > 100000 || text === "NO_REPLY")) throw new Error("not_complete");
   const ticket = !submit && !status ? path.join(STATE_DIR, "pickup-" + request + "-" + attempt) : "";
   if (ticket && flags.get("--ticket-file") !== ticket) throw new Error("invalid");
-  const until = Date.now() + 10000;
+  const until = Date.now() + 60000;
   // A new worker may run the claim command before worker-show has independently
   // confirmed its assignee. Never release the body until that check has landed.
   while (ticket && provider !== "home" && Date.now() < until) {
     const row = readJsonStrict(QUEUE_FILE).value?.tasks?.find(t => t.requestId === request);
-    if (!row || row.status !== "dispatching" || row.attempt !== attempt || row.identity) break;
+    if (!row || row.id !== id || row.provider !== provider || row.status !== "dispatching" ||
+        row.attempt !== attempt || row.identity || row.uncertain || !row.offeredAt ||
+        Date.now() - row.offeredAt >= 60000 || fs.existsSync(path.join(STATE_DIR, "dispatcher-paused"))) break;
     await sleep(100);
   }
   const result = await withFileLock(path.join(STATE_DIR, "dispatch-queue.lock"), () => {
@@ -1017,7 +1019,7 @@ async function requestCommand(command, args) {
       throw new Error("identity");
     }
     if (submit) {
-      if (!["started", "fallback_started", "verify"].includes(t.status) || !t.claimedAt || t.ticketHash ||
+      if (![provider === "home" ? "started" : "fallback_started", "verify"].includes(t.status) || !t.claimedAt || t.ticketHash ||
           t.submission || t.result || t.reply) throw new Error("not_owned");
       if (provider === "home") {
         t.result = t.reply = text;
@@ -1048,6 +1050,10 @@ async function requestCommand(command, args) {
         fs.realpathSync(t.fallbackWorktree) !== fs.realpathSync(process.cwd()) ||
         (t.scope !== "read-only" && !(t.scope === "authorized" && policy.fallbackScope === "authorized")) ||
         item.downloaded.length || item.failedMedia.length || item.quoteSummary || item.hasQuote)) throw new Error("not_authorized");
+    const meta = fs.lstatSync(ticket);
+    if (!meta.isFile() || meta.size !== 64 || (process.getuid && (meta.uid !== process.getuid() || (meta.mode & 0o077)))) {
+      throw new Error("unsafe_ticket");
+    }
     const digest = crypto.createHash("sha256").update(fs.readFileSync(ticket)).digest();
     const expected = Buffer.from(t.ticketHash, "hex");
     if (digest.length !== expected.length || !crypto.timingSafeEqual(digest, expected)) throw new Error("invalid");
